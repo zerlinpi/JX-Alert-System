@@ -138,13 +138,17 @@ def test_review_group_message_mentions_only_operators_with_a_private_copy_and_sh
         assert group.payload["delivery"]["mentions"] == {"ou_op1": ["101"], "ou_op2": ["102"]}
         assert all(row.payload["delivery"]["open_ids"] == [] for row in rows(db, excel=True))
         assert not any(row.chat_id == GROUP_CHAT for row in rows(db, excel=True))
-        grid = next(element for element in lead.payload["card"]["body"]["elements"] if element["tag"] == "table")
-        assert [column["display_name"] for column in grid["columns"]] == ["运营", "店铺", "广告活动", "异常", "关键数据"]
-        assert grid["page_size"] == 1
-        assert [(row["c0"], row["c1"], row["c2"]) for row in grid["rows"]] == [
-            ("皮泽霖", "香港川页", "SP-Auto"), ("高爽", "Campx", "SP-Exact")]
-        text = plain_text(lead.payload["card"])
-        assert text.index("SP-Exact") < text.index("复盘说明")
+        panels = lead.payload["card"]["body"]["elements"]
+        assert all(panel["tag"] == "collapsible_panel" for panel in panels)
+        assert [panel["header"]["title"]["content"] for panel in panels] == ["皮泽霖", "高爽", "复盘概览"]
+        assert [panel["expanded"] for panel in panels] == [True, False, False]
+        for panel, store, activity, other in [(panels[0], "香港川页", "SP-Auto", "SP-Exact"),
+                                               (panels[1], "Campx", "SP-Exact", "SP-Auto")]:
+            grid = panel["elements"][0]["content"]
+            assert len(grid.splitlines()) == 3  # header, separator, one actual campaign
+            assert f"| {store} | {activity} |" in grid
+            detail = "\n".join(element.get("content", "") for element in panel["elements"][1:])
+            assert activity in detail and other not in detail
         assert plain_text(group.payload["card"]) == "广告异常复盘\n请关注本次复盘。"
         assert lanes.delivery_blocked(settings, group.idempotency_key, group.payload, SEND) is None
     assert lanes.mention_plan(settings, group.payload) == (["ou_op1", "ou_op2"], {})
@@ -184,8 +188,9 @@ def test_a_leads_private_copy_names_the_operators_of_the_flagged_stores(settings
         lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner_for())
         db.commit()
         (lead,) = [row for row in rows(db) if row.chat_id == AD_LEAD]
-        text = plain_text(lead.payload["card"])
-        assert text.index("高爽") < text.index("SP-Exact") < text.index("未映射运营")
+        panels = lead.payload["card"]["body"]["elements"]
+        assert [panel["header"]["title"]["content"] for panel in panels] == ["高爽", "未映射运营", "复盘概览"]
+        assert "SP-Exact" in panels[0]["elements"][0]["content"]
         assert lanes.send_mentions(settings, lead.payload) == []
         exported = excel_strings(settings, rows(db, excel=True)[0])
         assert exported.index("高爽") < exported.index("SP-Exact") < exported.index("未映射运营")
@@ -245,7 +250,7 @@ def test_optional_private_operator_copies_hold_only_their_stores(settings, sessi
                                            (private[1], "102", "SP-Exact", "SP-Auto")):
             assert row.payload["delivery"]["profiles"] == [pid]
             card = plain_text(row.payload["card"])
-            assert found in card and excluded not in card and "复盘说明" not in card
+            assert found in card and excluded not in card and "合计浪费" not in card
         assert files(db) == [("jx_review_lead", AD_LEAD, "广告异常复盘_2026-11-22.xlsx"),
                              ("jx_review_operator", "ou_op1", "广告异常复盘_2026-11-22_皮泽霖.xlsx"),
                              ("jx_review_operator", "ou_op2", "广告异常复盘_2026-11-22_高爽.xlsx")]
@@ -258,7 +263,7 @@ def test_review_preview_and_excel_show_one_marketplace_day_and_its_baseline(sett
         values, info = lanes.preview(settings, "review", now=SEND, db=db, runner=runner_for())
         assert rows(db) == []
     assert info["report_date"] == "2026-11-22" and info["previous_window"] == ["2026-11-15", "2026-11-21"]
-    assert info["review_pages"] == ["未映射运营"]
+    assert info["review_pages"] == ["未映射运营", "复盘概览"]
     assert values[0]["header"]["title"]["content"] == "广告异常复盘 · 2026-11-22 对比前 7 日日均"
     filename, data = info["workbook"]
     assert filename == "广告异常复盘_2026-11-22"
@@ -272,7 +277,9 @@ def test_a_review_test_send_shares_full_pages_and_excel_only_with_the_lead(setti
     map_operators(settings, {"101": ("ou_op1", "皮泽霖"), "102": ("ou_op2", "高爽")})
     with session_factory() as db:
         values, info = lanes.preview(settings, "review", now=SEND, db=db, runner=runner_for())
-        assert info["review_pages"] == ["皮泽霖", "高爽"]
+        assert info["review_pages"] == ["皮泽霖", "高爽", "复盘概览"]
+        assert "SP-Auto" in plain_text(values[0]) and "SP-Exact" not in plain_text(values[0])
+        assert "SP-Exact" in plain_text(values[1]) and "SP-Auto" not in plain_text(values[1])
         result = lanes.queue_test(db, settings, "review", values, now=SEND, preview_id="review-pages",
                                   stores=info["audience"]["stores"], to_group=True, to_lead=True, mention=True,
                                   book=info["workbook"])
@@ -281,8 +288,9 @@ def test_a_review_test_send_shares_full_pages_and_excel_only_with_the_lead(setti
         assert plain_text(notice.payload["card"]) == "广告异常复盘\n请关注本次复盘。"
         assert lanes.delivery_blocked(settings, notice.idempotency_key, notice.payload, SEND) is None
         assert lanes.mention_plan(settings, notice.payload) == (["ou_op1", "ou_op2"], {})
-        grid = next(element for element in private.payload["card"]["body"]["elements"] if element["tag"] == "table")
-        assert grid["page_size"] == 1 and [row["c0"] for row in grid["rows"]] == ["皮泽霖", "高爽"]
+        panels = private.payload["card"]["body"]["elements"]
+        assert [panel["header"]["title"]["content"] for panel in panels] == info["review_pages"]
+        assert all(panel["tag"] == "collapsible_panel" for panel in panels)
         assert files(db) == [("jx_review_lead", AD_LEAD, "广告异常复盘_2026-11-22.xlsx")]
 
 

@@ -1,6 +1,5 @@
 """Lay out the review by confirmed operator, with the analysis after the tables."""
 from collections import defaultdict
-from copy import deepcopy
 from dataclasses import dataclass
 import re
 
@@ -18,14 +17,25 @@ _ADVICE = ("建议", "建议动作", "建议cpc", "建议出价", "处理建议"
 _STORE_KEYS = set(_STORE + _PROFILE)
 _CAMPAIGN_KEYS = set(_CAMPAIGN)
 _OPERATOR = {"运营", "运营人", "运营人员", "运营负责人", "负责人", "对应运营", "operator", "owner"}
-_METRICS = (
-    (("当日花费", "当日广告花费", "本期花费", "广告花费", "花费", "spend"), "花费"),
-    (("前7日日均花费", "前7天日均花费", "前7日均花费", "前七日日均花费", "基准日均花费", "日均花费"), "日均"),
-    (("当日广告订单", "广告订单", "当日订单", "订单", "conversions"), "广告订单"),
-    (("当日点击", "点击", "点击量", "clicks"), "点击"),
-    (("当日acos", "本期acos", "acos"), "ACOS"),
-    (("前7日acos", "前7天acos", "前七日acos", "基准acos"), "基准 ACOS"),
-)
+_SPEND = ("当日花费", "当日广告花费", "本期花费", "广告花费", "花费", "spend")
+_AVG_SPEND = ("前7日日均花费", "前7天日均花费", "前7日均花费", "前七日日均花费", "基准日均花费", "日均花费")
+_ORDERS = ("当日广告订单", "广告订单", "当日订单", "订单", "conversions")
+_CLICKS = ("当日点击", "点击", "点击量", "clicks")
+_ACOS = ("当日acos", "本期acos", "acos")
+_BASE_ACOS = ("前7日acos", "前7天acos", "前七日acos", "基准acos")
+_METRICS = ((_SPEND, "花费"), (_AVG_SPEND, "日均"), (_ORDERS, "广告订单"), (_CLICKS, "点击"),
+            (_ACOS, "ACOS"), (_BASE_ACOS, "基准 ACOS"))
+_SALES = ("当日广告销售额", "当日广告销售", "广告销售额", "销售额", "sales")
+_AVG_SALES = ("前7日日均广告销售额", "前7日日均销售额", "前7天日均销售额", "基准日均销售额")
+_PRODUCT = ("主推产品", "主推asin", "产品asin", "asin")
+_HISTORY = ("产品历史", "产品30天历史", "主推产品历史", "产品30天数据")
+_EVIDENCE = ("异常依据", "复盘依据", "判断依据")
+_FREE_METRICS = ("关键数据", "数据依据", "详细数据")
+_HISTORY_METRIC = re.compile(
+    r"(?<![A-Za-z0-9_])(CVR|ACOS|CPA|广告订单|广告销售额|花费|点击)"
+    r"\s*(?:[:：为=]\s*)?(\$?\s*\d+(?:,\d{3})*(?:\.\d+)?\s*%?)", re.IGNORECASE)
+_ASIN = re.compile(r"(?<![A-Za-z0-9])(?:B[A-Z0-9]{9}|\d{10})(?![A-Za-z0-9])")
+_FIGURE = re.compile(r"[+-]?\s*[$¥￥]?\s*\d+(?:,\d{3})*(?:\.\d+)?\s*(?:%|元|单|次)?")
 _PREFIX = re.compile(r"^\s*(?:[①②③④⑤⑥⑦⑧⑨⑩]|[一二三四五六七八九十0-9]+[、.．)）])\s*")
 _COUNT = re.compile(r"\s*[(（]\s*\d+\s*[)）]\s*$")
 _STRUCTURE = re.compile(r"最严重|异常店铺总览|店铺汇总|按问题类型|建议动作|复盘说明|复盘汇总")
@@ -38,6 +48,7 @@ _OPPORTUNITY = re.compile(r"机会|低花费高转化|低花费高订单")
 _LIST_PREFIX = re.compile(r"^\s*(?:[-*+]\s+|[0-9]+(?:[)）．、]|\.(?!\d))\s*)")
 _SUMMARY_HEADINGS = {"复盘说明", "复盘汇总", "复盘摘要", "异常摘要"}
 _ACTION_HEADINGS = {"建议动作", "活动建议", "操作建议", "建议"}
+_REVIEW_TITLE = re.compile(r"广告异常复盘(?:\s*[·：:]?\s*(?:\d{4}[-/年])?\d{1,2}[-/月]\d{1,2}日?)?")
 _SENTENCES = re.compile(r"[^。！？]+[。！？]?")
 _SUMMARY_LIMIT = 140
 _BLANK = {"", "—", "-", "–", "无", "N/A"}
@@ -102,10 +113,11 @@ def _category(title):
     return label if _CATEGORY.search(label) and not _STRUCTURE.search(label) else "—"
 
 
-def _metrics(columns, row):
-    facts = [f"{name} {value}" for labels, name in _METRICS if (value := _value(columns, row, labels)) != "—"]
+def _metrics(columns, row, *, private=False):
+    facts = [f"{name} {value}" for labels, name in _METRICS if (value := _value(columns, row, labels)) != "—"
+             and (not private or _FIGURE.fullmatch(value))]
     if not facts:
-        return _value(columns, row, ("关键数据", "数据依据", "详细数据"))
+        return "—" if private else _value(columns, row, _FREE_METRICS)
     return "\n".join(" · ".join(facts[index:index + 2]) for index in range(0, len(facts), 2))
 
 
@@ -169,22 +181,24 @@ def _by_store(findings):
     return grouped.values()
 
 
-def _owner_cards(title, label, rows, reserve):
+def _owner_cards(title, label, items, *, details=None, private=False, reserve=0):
     heading = markdown(f"**{md_safe(label, 48)}**")
 
     def make(values, suffix=""):
-        grid = table(_HEADERS, values, page_size=8)
+        rows = [(*item.compact[:3], _metrics(_columns(item.headers), item.row, private=True))
+                if private else item.compact for item in values]
+        grid = table(_HEADERS, rows, page_size=8)
         grid["row_height"] = "high"
-        return shell(title + suffix, [heading, grid], color="orange")
+        return shell(title + suffix, [heading, grid, *_footer(values, details, private=private)], color="orange")
 
     chunks, current = [], []
-    for row in rows:
-        candidate = current + [row]
+    for item in items:
+        candidate = current + [item]
         if current and (len(candidate) > _ROWS_PER_CARD or not card_fits(make(candidate, "（999/999）"), reserve)):
             chunks.append(current)
             current = []
             reserve = 0
-        current.append(row)
+        current.append(item)
     if current:
         chunks.append(current)
     if len(chunks) == 1:
@@ -222,6 +236,8 @@ def _note_layout(notes, findings, aliases, allowed):
         original, heading = part[1:]
         line = _LIST_PREFIX.sub("", original)
         title = _PREFIX.sub("", line).rstrip(":：").strip()
+        if _REVIEW_TITLE.fullmatch(title):
+            continue
         if title in _SUMMARY_HEADINGS | _ACTION_HEADINGS:
             actions = title in _ACTION_HEADINGS
             continue
@@ -251,52 +267,69 @@ def _note_layout(notes, findings, aliases, allowed):
 
 def _store_sections(items, details):
     for group in _by_store(items):
-        store = group[0].compact[0]
         reasons = list(dict.fromkeys(details.get(group[0].pid, ())))
-        actions = list(dict.fromkeys((item.compact[1], item.advice) for item in group
-                       if item.advice not in _BLANK and not _OPPORTUNITY.search(item.compact[2])))
-        if reasons or actions:
-            yield store, reasons, actions
+        yield group[0].compact[0], reasons, group
 
 
-def _footer(groups, labels, summary=(), details=None, *, private=False):
-    """Grouped bottom matter. Each store gets a separate block and each operator a larger gap."""
-    details = details or {}
+def _history_values(text):
+    metrics = "，".join(dict.fromkeys(f"{key.upper()} {value.strip()}"
+                                     for key, value in _HISTORY_METRIC.findall(text)))
+    return metrics or ("样本不足" if "样本不足" in text else "")
+
+
+def _review_facts(columns, row):
+    def joined(metrics):
+        return "，".join(f"{name} {md_safe(value, 45)}" for labels, name in metrics
+                        if _FIGURE.fullmatch(value := _value(columns, row, labels)))
+
+    today = joined(((_SPEND, "花费"), (_SALES, "广告销售额"), (_ORDERS, "广告订单"),
+                    (_CLICKS, "点击"), (_ACOS, "ACOS")))
+    previous = joined(((_AVG_SPEND, "日均花费"), (_AVG_SALES, "日均广告销售额"), (_BASE_ACOS, "ACOS")))
+    history = _history_values(_value(columns, row, _HISTORY))
+    product = _ASIN.search(_value(columns, row, _PRODUCT))
+    history_label = f"主推产品 {product[0]} 的历史 30 天" if product else "产品历史 30 天"
+    return [f"{label}：{values}" for label, values in (("当日", today), ("前 7 日", previous), (history_label, history))
+            if values]
+
+
+def _activity_note(item, reasons, *, private):
+    campaign, issue = item.compact[1:3]
+    if _OPPORTUNITY.search(issue):
+        return ""
+    columns = _columns(item.headers)
+    facts = _review_facts(columns, item.row)
+    evidence = _value(columns, item.row, _EVIDENCE) if not private else "—"
+    if not any((facts, evidence not in _BLANK, item.advice not in _BLANK)):
+        return ""
+    if campaign not in _BLANK:
+        lines = [f"**{md_safe(campaign, 140)}**"]
+    else:
+        lines = []
+    if issue not in _BLANK:
+        lines.append(f"异常：{md_safe(issue, 100)}")
+    lines.extend(facts)
+    if evidence not in _BLANK and stores._look(evidence) not in reasons:
+        lines.append(f"补充依据：{md_safe(evidence, 350)}")
+    if item.advice not in _BLANK:
+        lines.append(f"建议动作：{md_safe(item.advice, 350)}")
+    return "\n\n".join(lines)
+
+
+def _footer(items, details, *, private=False):
+    """Place each store's notes below the activities on this owner's page."""
     body = []
-    for owner, items in groups.items():
-        sections = list(_store_sections(items, details))
-        if not sections:
+    for store, reasons, group in _store_sections(items, details or {}):
+        reasons = reasons[:3]
+        described = {stores._look(reason) for reason in reasons}
+        activity_notes = list(dict.fromkeys(note for item in group
+                                            if (note := _activity_note(item, described, private=private))))
+        if not reasons and not activity_notes:
             continue
-        if not private:
-            heading = markdown(f"**{md_safe(labels[owner], 48)}**")
-            heading["margin"] = "16px 0px 0px 0px"
-            body.append(heading)
-        for store, reasons, actions in sections:
-            notes = [markdown(f"**{md_safe(store, 70)}**")]
-            notes[0]["margin"] = "4px 0px 0px 0px"
-            notes.extend(markdown(md_safe(reason, 350)) for reason in reasons)
-            for campaign, action in actions:
-                label = "" if campaign in _BLANK else f"{md_safe(campaign, 140)}："
-                notes.append(markdown(f"- {label}{md_safe(action, 350)}"))
-            body.extend(notes)
-    if not summary and not body:
-        return []
-    heading = "**活动建议**" if private else "**复盘说明**"
-    return [markdown(heading), *(markdown(md_safe(line, _SUMMARY_LIMIT + 1)) for line in summary), *body]
-
-
-def _append_footer(title, values, footer, *, reserve=0):
-    """Append in place if the last page can fit the footer, or return its continuation pages."""
-    if not footer:
-        return []
-    if values:
-        last = values[-1]
-        nodes = last["body"]["elements"]
-        if card_fits(shell(last["header"]["title"]["content"], nodes + footer, "orange"), reserve):
-            nodes.extend(footer)
-            return []
-    label = footer[0]["content"].strip("*")
-    return cards.split_cards(f"{title} · {label}", footer[1:], color="orange", reserve=0, max_cards=len(footer))
+        heading = markdown(f"**{md_safe(store, 70)}**")
+        heading["margin"] = "4px 0px 0px 0px"
+        body += [heading, *(markdown(md_safe(reason, 350)) for reason in reasons),
+                 *(markdown(note) for note in activity_notes)]
+    return [markdown("**复盘说明**"), *body] if body else []
 
 
 def _markdown_table(headers, rows):
@@ -306,7 +339,7 @@ def _markdown_table(headers, rows):
     return [line(headers), line(["---"] * len(headers)), *(line(row) for row in rows), ""]
 
 
-def _workbook(groups, labels, *, summary=(), details=None, appendix=()):
+def _workbook(groups, labels, *, summary=(), details=None, appendix=(), private=False):
     lines = []
     for owner, findings in groups.items():
         lines += [f"**{labels[owner]}**", ""]
@@ -314,6 +347,11 @@ def _workbook(groups, labels, *, summary=(), details=None, appendix=()):
             by_columns = defaultdict(list)
             for finding in group:
                 headers, row = finding.headers, finding.row
+                if private:
+                    scoped = [(key, (_history_values(value) or "—") if stores._look(key) in _HISTORY else value)
+                              for key, value in zip(headers, row) if stores._look(key) not in _EVIDENCE + _FREE_METRICS]
+                    headers = [key for key, _ in scoped]
+                    row = [value for _, value in scoped]
                 if len(headers) < cards.MAX_COLUMNS and not set(_ISSUE) & _columns(headers).keys():
                     headers, row = ["复盘问题", *headers], [finding.compact[2], *row]
                 by_columns[tuple(headers)].append(row)
@@ -370,26 +408,22 @@ def prepare(text, *, title, roster, names, directory, profiles, flagged):
         mentioned = list(dict.fromkeys(item.pid for item in items
                                        if item.pid in flagged and not _OPPORTUNITY.search(item.compact[2])))
         spoken = (owner, mentioned) if owner and mentioned else (None, [])
-        pages = _owner_cards(title, label, [item.compact for item in items],
-                             cards.MENTION_RESERVE if mentioned and owner else 0)
+        pages = _owner_cards(title, label, items, details=details,
+                             reserve=cards.MENTION_RESERVE if mentioned and owner else 0)
         values.extend(pages)
         labels.extend(_page_labels(label, pages))
         scopes.extend([spoken, *[(None, []) for _ in pages[1:]]])
         private = [item for item in items if item.pid in flagged]
         if owner and private:
-            private_pages = (deepcopy(pages) if len(private) == len(items)
-                             else _owner_cards(title, label, [item.compact for item in private], 0))
-            private_pages.extend(_append_footer(
-                title, private_pages, _footer({owner: private}, owner_names, private=True)))
+            private_pages = _owner_cards(title, label, private, private=True)
             affected = list(dict.fromkeys(item.pid for item in private))
-            operator_copies[owner] = private_pages, _workbook({owner: private}, owner_names), affected
+            operator_copies[owner] = private_pages, _workbook({owner: private}, owner_names, private=True), affected
 
-    reserve = cards.MENTION_RESERVE if scopes and scopes[-1][0] else 0
-    pages = _append_footer(title, values, _footer(groups, owner_names, summary, details), reserve=reserve)
-    if pages:
-        values.extend(pages)
-        labels.extend(_page_labels("复盘说明", pages))
-        scopes.extend((None, []) for _ in pages)
+    if summary:
+        values.append(shell(f"{title} · 复盘概览",
+                            [markdown(md_safe(line, _SUMMARY_LIMIT + 1)) for line in summary], "orange"))
+        labels.append("复盘概览")
+        scopes.append((None, []))
 
     source = _workbook(groups, owner_names, summary=summary, details=details, appendix=appendix)
     return Review(values, labels, scopes, source, operator_copies)

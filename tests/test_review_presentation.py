@@ -43,21 +43,22 @@ def test_owner_order_compact_data_and_footer_preserve_review_details():
 **建议动作**
 核对前三个搜索词。""", {"101": [AREA], "102": [GAO], "103": [GAO]})
 
-    assert value.labels == ["高爽", "Stephen", "未映射运营"]
-    assert value.scopes == [("ou_gao", ["102", "103"]), ("ou_stephen", ["101"]), (None, [])]
-    first, second, last = map(plain_text, value.cards)
+    assert value.labels == ["高爽", "Stephen", "未映射运营", "复盘概览"]
+    assert value.scopes == [("ou_gao", ["102", "103"]), ("ou_stephen", ["101"]), (None, []), (None, [])]
+    first, second, last, summary = map(plain_text, value.cards)
     assert "高爽" in first.splitlines()[1]
     assert "甲活动" in first and "乙活动" in first and "丙活动" not in first
     assert "店铺 | 广告活动 | 异常 | 关键数据" in first
     assert "花费 $100.00 · 日均 $45.00" in first and "广告订单 0" in first
-    assert "建议" not in first and "搜索词" not in first
+    assert first.index("乙活动") < first.index("复盘说明") < first.index("CPC 调至 $1.70")
+    assert "搜索词" not in first
     assert "Stephen" in second.splitlines()[1]
     assert "丙活动" in second and "机会 · 低花费高转化" in second
     assert "店铺汇总" not in first
     assert "全店零曝光" in first
     assert "三号活动" in last and "全店无曝光" in last
-    assert last.index("全店无曝光") < last.index("两家店需要控制点击成本")
-    assert "核对前三个搜索词" not in last and "CPC 调至 $1.70" in last
+    assert "两家店需要控制点击成本" in summary
+    assert "CPC 调至 $1.70" not in last and "核对前三个搜索词" not in summary
     assert "核对前三个搜索词" in value.workbook_text
     assert "错误运营" not in first + second + last + value.workbook_text
     assert "模型自己指定的人" not in first + second + last + value.workbook_text
@@ -107,22 +108,57 @@ def test_review_groups_notes_by_operator_and_store_without_repeating_suggestions
 
     first_grid = value.cards[0]["body"]["elements"][1]
     assert [row["c1"] for row in first_grid["rows"]] == ["广泛:词组", "自动:低", "精确广告"]
-    complete = "\n".join(map(plain_text, value.cards))
-    assert complete.count("**复盘说明**") == 1
-    notes = complete.split("**复盘说明**")[1]
-    assert notes.index("**高爽**") < notes.index("**Campx**") < notes.index("**FITFIZZ**") < notes.index("**Stephen**")
-    assert notes.index("**香港川页**") < notes.index("**星选:Outlet**")
-    assert "两家店共两个活动" in notes and "20.93%" in notes
-    assert "两项活动的花费" in notes and "核对曝光" in notes and "最近三天的样本" in notes
-    assert notes.count("CPC 调至 1.60") == 1
-    assert not any(word in notes for word in ("重复降价", "加出价给机会", "未归属说明", "第三句"))
+    first, second, summary = map(plain_text, value.cards)
+    assert value.labels == ["高爽", "Stephen", "复盘概览"]
+    assert first.count("**复盘说明**") == second.count("**复盘说明**") == 1
+    assert first.index("复盘说明") < first.index("**Campx**") < first.index("**FITFIZZ**")
+    assert second.index("复盘说明") < second.index("**香港川页**") < second.index("**星选:Outlet**")
+    assert "两家店共两个活动" in summary and "20.93%" in summary
+    assert "两项活动的花费" in first and "核对曝光" in second and "最近三天的样本" in second
+    assert first.count("CPC 调至 1.60") == 1
+    assert "星选:Outlet" not in first and "Campx" not in second
+    assert not any(word in first + second + summary
+                   for word in ("重复降价", "加出价给机会", "未归属说明", "第三句"))
     gaps = {element["content"]: element.get("margin")
             for card in value.cards for element in card["body"]["elements"] if element["tag"] == "markdown"}
-    assert gaps["**高爽**"] == "16px 0px 0px 0px" and gaps["**FITFIZZ**"] == "4px 0px 0px 0px"
+    assert gaps["**FITFIZZ**"] == "4px 0px 0px 0px"
     assert "未归属说明" in value.workbook_text and "第三句摘要" in value.workbook_text
     personal = "\n".join(map(plain_text, value.operator_copies["ou_gao"][0]))
     assert "CPC 调至 1.60" in personal and "检查搜索词" in personal
     assert "两家店共两个活动" not in personal and "星选:Outlet" not in personal
+
+
+def test_unequal_operator_pages_keep_observed_evidence_and_actions_together():
+    value = render("""**高花费**
+| 店铺 | 广告活动 | 主推产品 | 当日花费 | 前7日日均花费 | 当日广告销售额 | 前7日日均广告销售额 | 当日点击 | 当日广告订单 | 当日ACOS | 前7日ACOS | 产品历史 | 异常依据 | 建议 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Campx | 甲活动 | B000000005 | $141.18 | $107.00 | $0.00 | $172.00 | 70 | 0 | — | 23.0% | CVR 10.1% / ACOS 23% | 当日点击70次未产生广告订单。 | 核对搜索词后将 CPC 降至 $1.85。 |
+| FITFIZZ | 乙活动 | B000000006 | $53.20 | — | — | — | — | 2 | 50.3% | 22.7% | 样本不足 | — | 核对出价。 |
+| Campx | 丙活动 | — | $51.00 | — | — | — | 21 | 1 | — | — | — | — | 核对流量。 |
+
+**复盘说明**
+广告异常复盘 · 11-30
+整体表现待核查，Campx 和 FITFIZZ 有不同类型的异常。
+- Campx：该店出现点击增加但未出单的活动。
+- FITFIZZ：ACOS 高于前 7 日。
+""", {"102": [GAO], "103": [WUU]})
+
+    first, second, overview = map(plain_text, value.cards)
+    assert [len(card["body"]["elements"][1]["rows"]) for card in value.cards[:2]] == [2, 1]
+    assert first.index("丙活动") < first.index("复盘说明")
+    assert "乙活动" not in first and "FITFIZZ" not in first
+    assert "甲活动" not in second and "Campx" not in second
+    assert "整体表现待核查" in overview and "11-30" not in overview
+    assert "当日：花费 $141.18，广告销售额 $0.00，广告订单 0，点击 70" in first
+    assert "前 7 日：日均花费 $107.00，日均广告销售额 $172.00，ACOS 23.0%" in first
+    assert "主推产品 B000000005 的历史 30 天：CVR 10.1%，ACOS 23%" in first
+    assert "补充依据：当日点击70次未产生广告订单" in first and "CPC 降至 $1.85" in first
+    assert "主推产品 B000000006 的历史 30 天：样本不足" in second and "广告销售额" not in second
+    private_pages, private_source, _ = value.operator_copies["ou_gao"]
+    personal = "\n".join(map(plain_text, private_pages))
+    assert "广告销售额 $0.00" in personal and "前 7 日：日均花费 $107.00" in personal
+    for private in (personal, private_source):
+        assert "FITFIZZ" not in private and "整体表现" not in private and "当日点击70次未产生" not in private
 
 
 def test_ambiguous_or_conflicting_store_ids_never_assign_a_guessed_operator():
@@ -135,20 +171,22 @@ def test_ambiguous_or_conflicting_store_ids_never_assign_a_guessed_operator():
 | --- | --- | --- | --- | --- |
 | 同名店 | — | 未确认店铺 | ACOS 上升 | 50% |
 | 其他店 | 101 | 店铺资料冲突 | ACOS 上升 | 60% |
-| 同名店 | 101 | 共同负责活动 | 低花费高转化 | 订单 10 |
+| 同名店 | 101 | 共同负责活动 | 低花费高转化 | 其他店订单 10 |
 | 其他店 | 103 | 明确活动 | ACOS 上升 | 80% |
 | 同名店 | 102 | 非异常机会 | 低花费高转化 | 10 单 |
 说明放在最后。""", {"101": [AREA, WUU], "102": [GAO],
                      "103": [{"open_id": "ou_without_name", "name": ""}]}, roster=roster,
                    flagged=("101", "103"))
 
-    assert value.labels == ["Stephen", "吴学钦", "运营姓名未设置", "高爽", "未映射运营"]
+    assert value.labels == ["Stephen", "吴学钦", "运营姓名未设置", "高爽", "未映射运营", "复盘概览"]
     assert all("共同负责活动" in plain_text(card) for card in value.cards[:2])
-    assert value.scopes == [(None, []), (None, []), ("ou_without_name", ["103"]), (None, []), (None, [])]
+    assert value.scopes == [(None, []), (None, []), ("ou_without_name", ["103"]), (None, []), (None, []), (None, [])]
     assert value.operator_copies["ou_stephen"][2] == ["101"]  # A private copy includes opportunity data.
+    private_cards, private_excel, _ = value.operator_copies["ou_stephen"]
+    assert "其他店订单" not in plain_text(private_cards[0]) + private_excel
     assert "ou_without_name" not in plain_text(value.cards[2])
     assert "ou_gao" not in value.operator_copies
-    assert "未确认店铺" in plain_text(value.cards[-1]) and "店铺资料冲突" in plain_text(value.cards[-1])
+    assert "未确认店铺" in plain_text(value.cards[-2]) and "店铺资料冲突" in plain_text(value.cards[-2])
     assert "说明放在最后" not in plain_text(value.operator_copies["ou_without_name"][0][-1])
 
 
@@ -169,7 +207,11 @@ def test_long_owner_review_uses_sized_continuations_without_losing_campaigns():
     assert activities[-1].startswith("活动-074-")
     assert "文字留待底部" not in plain_text(result.cards[0])
     assert len(set(result.labels)) == len(result.labels)
-    footer = "\n".join(plain_text(card) for card, label in zip(result.cards, result.labels) if label.startswith("复盘说明"))
-    assert "文字留待底部" in footer and "处理建议-074" in footer
+    assert "文字留待底部" in plain_text(result.cards[-1]) and result.labels[-1] == "复盘概览"
+    assert "处理建议-074" in plain_text(result.cards[-2])
+    for page in result.cards[:-1]:
+        rows = page["body"]["elements"][1]["rows"]
+        rendered = plain_text(page)
+        assert len(rows) == rendered.count("建议动作：处理建议-") and all(row["c1"][:7] in rendered for row in rows)
     full_data = [part for part in workbook.blocks(result.workbook_text) if part[0] == "table"]
     assert len(full_data[0][3]) == 75 and full_data[0][3][-1][-1] == "处理建议-074"

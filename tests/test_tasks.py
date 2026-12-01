@@ -100,7 +100,8 @@ def test_the_review_judges_anomalies_by_the_products_own_history_and_value():
     # Campaigns in an AI managed group get group-level advice, never bid numbers (Skill rule).
     assert "campaign.aiGroupId_" in review and "不给出价数字" in review
     columns = [name.strip() for name in re.search(r"表格「(店铺 \| Campaign[^」]+)」", review).group(1).split("|")]
-    assert {"主推产品", "客单价", "产品历史"} <= set(columns) and columns[-1] == "运营"
+    assert {"主推产品", "客单价", "产品历史", "异常依据", "当日广告销售额", "前7日日均广告销售额"} <= set(columns)
+    assert columns[-1] == "运营"
     assert len(columns) <= cards.MAX_COLUMNS
 
 
@@ -114,6 +115,7 @@ def test_review_pins_one_closed_day_and_prior_seven_across_months_and_custom_pro
     message = tasks.task_message("review", {"prompt": custom}, now=now, monitored={"101"})
     assert "每个活动一行，活动表用「店铺」和「Campaign」列" in message
     assert "汇总和补充说明放表格之后" in message and "不要重复另列" in message
+    assert "数据事实和待核查的判断分开" in message
     assert message.endswith(custom)
     assert "自定义说明如仍写两段七日对比，日期和计算以本固定口径为准" in message
     assert "七日合计 ÷ 7" in message and "不对日比率求平均" in message
