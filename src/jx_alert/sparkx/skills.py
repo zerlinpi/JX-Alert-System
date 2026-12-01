@@ -93,14 +93,15 @@ def catalog(manifest):
         name, path, tools = entry.get("name"), entry.get("path"), entry.get("mcp_tools")
         if (isinstance(name, str) and _NAME.fullmatch(name) and isinstance(path, str) and _NAME.fullmatch(path)
                 and isinstance(tools, list) and tools and all(isinstance(tool, str) for tool in tools)):
-            tools = [tool[:80] for tool in tools[:40]]
+            tools = list(dict.fromkeys(tools))
             kind = "read" if set(tools) <= READ_TOOLS else "write" if set(tools) <= KNOWN_TOOLS else "unsupported"
             found.append({"name": name, "path": path, "version": str(entry.get("version") or "")[:20],
-                          "description": str(entry.get("description") or "")[:600], "mcp_tools": tools,
+                          "description": str(entry.get("description") or "")[:600],
+                          "mcp_tools": [tool[:80] for tool in tools[:40]],
                           "required": entry.get("required") is True, "kind": kind,
                           "installable": kind != "unsupported",
                           "write_tools": [tool for tool in tools if tool in WRITE_TOOLS],
-                          "blocked_tools": [tool for tool in tools if tool not in KNOWN_TOOLS]})
+                          "blocked_tools": [tool[:80] for tool in tools if tool not in KNOWN_TOOLS][:40]})
     return found
 
 
@@ -156,9 +157,15 @@ def save_choices(settings, disabled, revision):
     path = _choices_path(settings)
     try:
         with private_file.locked(path):
-            if choices(settings)["revision"] != revision:
+            current = choices(settings)
+            if current["revision"] != revision:
                 raise SkillsError("Skills 设置已更新，请刷新后重新选择。", 409)
-            candidate = {"version": 1, "revision": secrets.token_hex(32), "disabled": sorted(set(disabled)),
+            # The console only sends visible switches. Remember decisions when official Skills disappear
+            # or stop being optional, so a later release cannot silently turn them back on.
+            switchable = {name for name, entry in names.items() if not entry.get("required") and not entry.get("write")}
+            unavailable = set(current["disabled"]) - switchable
+            candidate = {"version": 1, "revision": secrets.token_hex(32),
+                         "disabled": sorted(set(disabled) | unavailable),
                          "updated_at": datetime.now(timezone.utc).isoformat()}
             private_file.replace_json(path, candidate)
     except private_file.Busy:
@@ -344,7 +351,8 @@ def _state(entry, installed_names, off, offered, write_on):
     """(state, tools) of one catalog entry for the console."""
     kind = _kind(entry)
     if kind == "unsupported":
-        return "unsupported", [tool for tool in entry.get("mcp_tools") or () if tool not in KNOWN_TOOLS]
+        return "unsupported", entry.get("blocked_tools") or [
+            tool for tool in entry.get("mcp_tools") or () if tool not in KNOWN_TOOLS]
     if entry["name"] not in installed_names:
         return "not_installed", []
     if kind == "write" and not write_on:
@@ -385,12 +393,17 @@ def status(settings, *, check=False, transport=None, offered=None, write_on=Fals
     if check:
         try:
             manifest = latest_manifest(transport=transport)
-            versions = {entry["name"]: entry["version"] for entry in selected(manifest)}
+            upstream = {entry["name"]: entry for entry in catalog(manifest)}
             current = {entry["name"]: entry.get("version") for entry in view["skills"]}
+            compatible = {name: entry["version"] for name, entry in upstream.items() if entry["installable"]}
+            added = sorted(compatible.keys() - current.keys())
+            updated = sorted(name for name in compatible.keys() & current.keys() if compatible[name] != current[name])
             view["latest"] = {"release": str(manifest.get("release") or "")[:20],
                               "updated_at": str(manifest.get("updated_at") or "")[:20],
-                              "outdated": sorted(name for name, version in versions.items()
-                                                 if current.get(name) != version)}
+                              "outdated": sorted(added + updated), "added": added, "updated": updated,
+                              "removed": sorted(current.keys() - upstream.keys()),
+                              "blocked": [{"name": name, "version": entry["version"], "tools": entry["blocked_tools"]}
+                                          for name, entry in sorted(upstream.items()) if not entry["installable"]]}
         except SkillsError as exc:
             view["error"] = exc.detail
     return view

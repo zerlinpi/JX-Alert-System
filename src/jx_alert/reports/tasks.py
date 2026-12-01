@@ -57,11 +57,10 @@ DEFAULT_PROMPTS = {
 - 托管组里的 campaign（campaign.aiGroupId_ 不为 0）由 AI 调价：只给托管组层面的建议（目标 ACOS、组预算），不给出价数字。
 - 同类问题按当日估算的浪费金额排序：浪费 = 当日花费 − 当日广告订单 × 产品历史 CPA（没有历史时用 T）。
 结构：
-开头一句加粗：「K 个店铺检出 X 个异常 campaign，合计浪费约 $Y。」，紧接一句写当日广告花费、广告销售额与前 7 日日均值的变化，以及当日 ACOS 与前 7 日 ACOS 的百分点差。开头不写店铺总数、有投放数据的店铺数、币种、暂定值和判定阈值的取法。
-**一、最严重**：最需要马上处理的问题，一两句话说明为什么严重（带浪费金额和产品客单价）。
-**二、异常店铺总览**：表格「店铺 | 当日花费 | 前7日日均花费 | 当日ACOS | 前7日ACOS | 异常数 | 主要问题 | 运营」。
-**三、按问题类型看具体 campaign**：每类一张表，表前只写类型名称（例如「① 高花费零出单」），不重复判定条件；表格「店铺 | Campaign | 主推产品 | 客单价 | 当日花费 | 前7日日均花费 | 当日点击 | 当日广告订单 | 当日ACOS | 前7日ACOS | 产品历史 | 建议 | 运营」：主推产品写 ASIN（可带简短品名），产品历史写 30 天 CVR 和 ACOS（例如「CVR 6.2% / ACOS 28%」，样本不足写「样本不足」），建议写建议 CPC（例如 2.45 → 1.80；托管组写组层面建议）；⑤ 机会单独列出。没有检出的类型整段不写（不写「本期无检出」），也不写排查过程（例如「已确认处于暂停状态」）。
-**四、建议动作**：3–5 条，每条针对上面已列出的一个异常店铺、不超过 60 字，先说动作再说理由，带具体的出价或预算建议（托管组除外）；没有列出的店铺不写。
+**按问题类型列出广告活动**：每类一张表，表前只写类型名称（例如「① 高花费零出单」），不重复判定条件；表格「店铺 | Campaign | 主推产品 | 客单价 | 当日花费 | 前7日日均花费 | 当日点击 | 当日广告订单 | 当日ACOS | 前7日ACOS | 产品历史 | 建议 | 运营」：主推产品写 ASIN（可带简短品名），产品历史写 30 天 CVR 和 ACOS（例如「CVR 6.2% / ACOS 28%」，样本不足写「样本不足」），建议写建议 CPC（例如 2.45 → 1.80；托管组写组层面建议）；⑤ 机会单独列出。没有检出的类型整段不写（不写「本期无检出」），也不写排查过程（例如「已确认处于暂停状态」）。
+**异常店铺总览**：表格「店铺 | 当日花费 | 前7日日均花费 | 当日ACOS | 前7日ACOS | 异常数 | 主要问题 | 运营」。
+**复盘说明**：先简述「K 个店铺检出 X 个异常 campaign，合计浪费约 $Y。」，再写当日花费、广告销售额与前 7 日日均值的变化、当日 ACOS 与前 7 日 ACOS 的百分点差，以及最需要处理的问题。省略店铺总数、有投放数据的店铺数、币种、暂定值和阈值说明。
+**建议动作**：3–5 条，每条针对上面已列出的一个异常店铺、不超过 60 字，先说动作再说理由，带具体的出价或预算建议（托管组除外）；没有列出的店铺不写。
 口吻直接，像资深投手在群里复盘。""",
     "hourly": "",
 }
@@ -124,6 +123,12 @@ _REVIEW_PERIOD_RULES = (
     "更早的 30 天产品历史只用于校准 T、产品历史转化能力和建议，不替代同一对象前 7 日的对照。"
 )
 
+_REVIEW_LAYOUT_RULES = (
+    "展示用的固定格式：每个活动一行，活动表用「店铺」和「Campaign」列。店铺列只填目录中的准确简称；"
+    "活动名照录，问题分类单独写为表前小标题或表内的「异常」列。全店零曝光用带「店铺」列的表格。"
+    "按问题分类输出活动表，放量机会单独标明。汇总、分析和详细建议放表格之后，不在开头重复列运营名单。"
+)
+
 
 def task_message(lane, config, *, now, monitored, alerted=()):
     """The user message of one scheduled run: fixed scope and contract + the owner's task text."""
@@ -137,7 +142,8 @@ def task_message(lane, config, *, now, monitored, alerted=()):
         p0, p1 = dates["previous_window"]
         return ("【定时任务 · 08:30 广告异常复盘】\n"
                 f"统计日：{dates['report_date']}（美西已结束的完整日）；前 7 日对照：{p0} ~ {p1}（美西日期）。\n"
-                + _REVIEW_PERIOD_RULES + "\n" + _scope(monitored) + "\n" + _OUTPUT + "\n" + _stores_line(lane)
+                + _REVIEW_PERIOD_RULES + "\n" + _REVIEW_LAYOUT_RULES + "\n" + _scope(monitored) + "\n"
+                + _OUTPUT + "\n" + _stores_line(lane)
                 + "\n\n" + TASK_LABEL + "\n"
                 + prompt_text(lane, config))
     local = marketplace_now(now)
@@ -428,13 +434,3 @@ def affected_stores(client, text, roster, monitored, *, lane="review"):
     return [str(item) for item in ids if str(item) in monitored] if isinstance(ids, list) else []
 
 
-def scope_report(settings, text, store_names, *, client_factory=None):
-    """The review limited to one operator's stores (no tools, nothing added); None when nothing remains."""
-    client = _client(settings, client_factory)
-    result = client.chat([
-        {"role": "system", "content": "你是编辑。把下面的广告异常复盘裁剪成只与指定店铺有关的版本：保留原有结构、"
-                                      "表格和数字，删除其他店铺的行和段落，不增加任何内容。如果没有与这些店铺有关的内容，只输出 NONE。"},
-        {"role": "user", "content": "指定店铺：" + "、".join(store_names) + "\n\n复盘正文：\n" + text[:60_000]}],
-        max_tokens=16000)
-    scoped = result["content"].strip()
-    return None if not scoped or scoped.upper() == "NONE" else scoped

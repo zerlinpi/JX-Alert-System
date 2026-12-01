@@ -121,6 +121,44 @@ def test_status_reports_outdated_skills(settings):
                                                        "sparkx-edit-ads", "sparkx-promo-prep", "sparkx-query-market-data"]
 
 
+def test_official_updates_list_and_add_compatible_skills_without_changing_other_choices(settings):
+    install_fake(settings)
+    weekly, newer_read, unsupported = "sparkx-weekly-ads-report", "sparkx-new-read", "sparkx-new-unsupported"
+    skills.save_choices(settings, [weekly], skills.choices(settings)["revision"])
+    newer = {**MANIFEST, "release": "v1.4.0", "skills": [
+        {**MANIFEST["skills"][0], "version": "1.4.12"}, MANIFEST["skills"][2], MANIFEST["skills"][3],
+        MANIFEST["skills"][4], {"name": newer_read, "path": newer_read, "version": "1.0.0",
+                                "mcp_tools": ["get_ads_perf"]},
+        {"name": unsupported, "path": unsupported, "version": "1.0.0",
+         "mcp_tools": ["get_ads_perf"] * 41 + ["new_upstream_tool"]}]}
+    view = skills.status(settings, check=True, transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json=newer)))
+    latest = view["latest"]
+    assert latest["added"] == [newer_read]
+    assert latest["updated"] == ["sparkx-query-ads-performance"]
+    assert latest["outdated"] == [newer_read, "sparkx-query-ads-performance"]
+    assert latest["removed"] == [weekly]
+    assert latest["blocked"] == [{"name": unsupported, "version": "1.0.0", "tools": ["new_upstream_tool"]}]
+    assert not any(row["name"] == newer_read for row in view["catalog"])  # Checking never installs.
+
+    extra = {f"skills/{newer_read}/SKILL.md": "New analysis", f"skills/{unsupported}/SKILL.md": "Unsupported"}
+    selected = skills.install(settings, transport=transport(archive(extra=extra, manifest=newer)))
+    assert "New analysis" in skills.read(settings, skills.for_agent(settings), newer_read)
+    assert {row["name"] for row in selected["skills"]} >= {newer_read, "sparkx-edit-ads"}
+    assert {row["name"] for row in skills.for_agent(settings)["skills"]}.isdisjoint({weekly, unsupported,
+                                                                                   "sparkx-edit-ads"})
+
+    # The console only submits installed optional read names. A disappeared Skill remains
+    # disabled if the official manifest restores it after the owner's next save.
+    skills.save_choices(settings, [newer_read], skills.choices(settings)["revision"])
+    restored = {**newer, "release": "v1.4.1", "skills": [*newer["skills"], MANIFEST["skills"][1]]}
+    skills.install(settings, transport=transport(archive(extra=extra, manifest=restored)))
+    assert skills.choices(settings)["disabled"] == [newer_read, weekly]
+    states = {row["name"]: row["state"] for row in skills.status(settings)["catalog"]}
+    assert states[newer_read] == states[weekly] == "off"
+    assert states[unsupported] == "unsupported" and states["sparkx-edit-ads"] == "write_off"
+
+
 def test_optional_skills_can_be_switched_off_but_required_ones_stay_on(settings, monkeypatch):
     monkeypatch.setattr(skills, "_auto_attempt", {"at": 0.0})
     install_fake(settings)

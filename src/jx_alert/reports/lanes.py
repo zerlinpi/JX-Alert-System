@@ -2,19 +2,20 @@
 
 daily   08:30 Beijing: DeepSeek queries SparkX and writes the daily report → report group (@ the
         operators of the stores it flags) + 总负责人
-review  08:30 Beijing: reviewed day vs prior seven-day baseline → report group (@ the affected stores'
-        operators once mapped) + 广告负责人; optional private copies per operator
+review  08:30 Beijing: reviewed day vs prior seven-day baseline → full copy to 广告负责人, scoped
+        copies to mapped operators, and an optional group reminder without report data
 hourly  every hour inside the owner's window: wasteful/opportunity campaigns today, found by
         DeepSeek and checked against the SparkX rows → report group (@ operators) + 广告负责人;
         each campaign/category once per marketplace day
 test    the owner's test send of a console preview (jx:test:… keys, receipt jx_test): the same
         cards and Excel, with no 测试 wording; never counts as a lane run or as an hourly alert
 
-All lanes are on by default and still notify the group when no operator is mapped.
+All lanes are on by default.
 Cards are frozen at queue time; before each POST the worker re-checks the switch,
 the window and the exact recipient. The group copy @-mentions the operators of the
-affected stores; a lead's private copy names them in a first line instead (「对应运营：
-高爽（Campx）…；未映射运营：…」, owner Nov 2026). Each card message is followed by its
+affected stores. Reviews put each operator's ads on their own page and keep the
+explanations last. Other lead copies name the affected operators in the first line.
+Each report is followed by its
 Excel copy (owner, Nov 2026): the whole message on its first sheet, dated, saved under
 data/reports and sent to exactly the recipients of that message (transport ``app_file``).
 """
@@ -28,7 +29,8 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 
 from jx_alert.ai.deepseek import DeepSeekError
-from jx_alert.reports import archive, cards, recipients, tasks, workbook
+from jx_alert.notifications.cards import simple_card
+from jx_alert.reports import archive, cards, recipients, review, tasks, workbook
 from jx_alert.reports import settings as lane_settings
 from jx_alert.sparkx import stores as directory_module
 from jx_alert.sparkx.client import SparkXError
@@ -103,11 +105,20 @@ def delivery_window(key, payload, now):
 def delivery_blocked(settings, key, payload, now):
     """A reason to keep the record unsent, or None when this exact send is still wanted."""
     lane = payload.get("jx_lane")
+    delivery = payload.get("delivery") or {}
+    role = delivery.get("role")
+    if lane == "review" and role == recipients.role(lane, "group") and (
+        payload.get("jx_review_notice") is not True or payload.get("card") != _review_notice()
+        or payload.get("transport") == FILE_TRANSPORT
+    ):
+        return "复盘群内只发提醒，此明细不发送"
+    if lane == "review" and role == recipients.role(lane, "operator") and payload.get("jx_review_scoped") is not True:
+        return "复盘范围已更新，此运营私聊不发送"
     if payload.get("jx_test") is True:
         # The owner chose this recipient for this test; the lane's switches do not apply.
         if delivery_window(key, payload, now)[0] != "READY":
             return "测试消息已过发送时段，保留记录不补发"
-        return recipients.delivery_current(settings, lane, payload.get("delivery") or {})
+        return recipients.delivery_current(settings, lane, delivery)
     try:
         config = lane_settings.load(settings)["lanes"][lane]
     except (lane_settings.SettingsError, KeyError):
@@ -116,7 +127,6 @@ def delivery_blocked(settings, key, payload, now):
         return "该通知已停用，保留记录不补发"
     if delivery_window(key, payload, now)[0] != "READY":
         return "已过发送时段，保留记录不补发"
-    delivery = payload.get("delivery") or {}
     kind = (delivery.get("role") or "").rsplit("_", 1)[-1]
     flag = {"group": "to_group", "lead": "to_lead", "operator": "to_operators"}.get(kind)
     if flag is None or not config.get(flag):
@@ -145,7 +155,7 @@ def mention_plan(settings, payload):
     if not wanted:
         return [], {}
     entries = recipients.current_mention_stores(settings, delivery)
-    return [uid for uid, _ in entries], recipients.mention_labels(delivery, entries)
+    return [uid for uid, _ in entries], {} if lane == "review" else recipients.mention_labels(delivery, entries)
 
 
 def send_mentions(settings, payload):
@@ -356,6 +366,56 @@ def _names(result):
     return directory_module.display_names(roster) if roster else {}
 
 
+def _review_layout(result, directory, names, title):
+    return review.prepare(result["content"], title=title, roster=result["roster"], names=names,
+                          directory=directory, profiles=result["profiles"], flagged=result["stores"])
+
+
+def _review_notice():
+    return simple_card("广告异常复盘", "请关注本次复盘。", "orange")
+
+
+def _queue_review(db, settings, result, directory, routes, plans, config, now, layout, extra):
+    ids, files, operators = [], [], {}
+    day, title = extra["jx_day"], _title("review", result)
+    full = [plan for plan in plans if plan["role"] == recipients.role("review", "lead")]
+    if layout.cards:
+        archive_copy = save_book(settings, "review", lambda: report_book(
+            "review", result, layout.workbook_text, now, title=title), now)
+        files += [archive_copy["name"]] if archive_copy else []
+        for delivery in full:
+            ids += _queue_message(db, "review", day, delivery, layout.cards, archive_copy, now, extra)
+    if config["to_operators"]:
+        for delivery in recipients.operator_deliveries(settings, routes, directory, "review", set(result["stores"]),
+                                                        exclude={plan["receive_id"] for plan in full}):
+            uid = delivery["receive_id"]
+            if uid not in layout.operator_copies:
+                continue
+            values, text, profiles = layout.operator_copies[uid]
+            delivery = {**delivery, "profiles": profiles}
+            own = save_book(settings, "review", lambda: report_book("review", result, text, now, title=title),
+                            now, who=delivery["name"])
+            files += [own["name"]] if own else []
+            queued = _queue_message(db, "review", day, delivery, values, own, now,
+                                    {**extra, "jx_profiles": profiles, "jx_review_scoped": True})
+            if queued:
+                affected = {pid for page_uid, page_profiles in layout.scopes if page_uid == uid for pid in page_profiles}
+                operators[uid] = sorted(affected, key=int)
+                ids += queued
+    if layout.cards and result["stores"]:
+        for delivery in plans:
+            if delivery["role"] != recipients.role("review", "group"):
+                continue
+            if config["mention_operators"]:
+                mentions = {uid: pids for uid, pids in operators.items() if pids}
+                delivery = recipients.with_operator_mentions(delivery, mentions)
+            notice = _enqueue(db, "review", day, delivery, _review_notice(), now,
+                              {"jx_day": day, "jx_review_notice": True})
+            if notice:
+                ids.append(notice)
+    return ids, files, len(operators)
+
+
 def _gate(settings, config, now):
     if not config["enabled"]:
         return "DISABLED"
@@ -368,7 +428,7 @@ def _gate(settings, config, now):
     return None
 
 
-def queue_morning_lane(db, settings, lane, *, now, runner=None, scoper=None):
+def queue_morning_lane(db, settings, lane, *, now, runner=None):
     """Run DeepSeek once, freeze the cards and enqueue them per recipient for today's Beijing date."""
     if lane not in {"daily", "review"}:
         raise ValueError("Unknown morning lane")
@@ -405,38 +465,26 @@ def queue_morning_lane(db, settings, lane, *, now, runner=None, scoper=None):
         return {"status": "FAILED", **failure}
     color = "blue" if lane == "daily" else ("orange" if result["stores"] else "green")
     title = _title(lane, result)
-    values = cards.report_cards(title, result["content"], color=color)
     names = _names(result)
-    responsible = recipients.responsible(directory, set(result["stores"]), names)
-    lead_values = cards.with_operator_line(values, cards.operator_line(*responsible))
-    attachment = save_book(settings, lane, lambda: report_book(lane, result, result["content"], now, title=title,
-                                                               responsible=responsible), now)
-    files = [attachment["name"]] if attachment else []
     extra = {"jx_day": day, "jx_profiles": result["profiles"]}
-    plans = _mention_operators(plans, settings, routing_data, directory, config, lane, set(result["stores"]), names)
-    ids = []
-    for delivery in plans:
-        ids += _queue_message(db, lane, day, delivery, _for(delivery, lane, values, lead_values), attachment, now,
-                              extra)
     scoped = 0
-    if lane == "review" and config["to_operators"] and result["stores"]:
-        leads = {plan["receive_id"] for plan in plans if plan["receive_id_type"] == "open_id"}
-        for delivery in recipients.operator_deliveries(settings, routing_data, directory, lane,
-                                                      set(result["stores"]), exclude=leads):
-            stores = [names.get(key, key) for key in delivery["profiles"]]
-            try:
-                text = (scoper or tasks.scope_report)(settings, result["content"], stores)
-            except DeepSeekError:
-                text = None
-            if not text:
-                continue
-            scoped += 1
-            own_title = title + " · 你负责的店铺"
-            own = save_book(settings, lane, lambda: report_book(lane, result, text, now, title=own_title), now,
-                            who=delivery["name"])
-            files += [own["name"]] if own else []
-            ids += _queue_message(db, lane, day, delivery, cards.report_cards(own_title, text, color=color), own, now,
-                                  {**extra, "jx_profiles": delivery["profiles"]})
+    if lane == "review":
+        layout = _review_layout(result, directory, names, title)
+        values = layout.cards
+        ids, files, scoped = _queue_review(db, settings, result, directory, routing_data, plans, config, now,
+                                           layout, extra)
+    else:
+        content = result["content"]
+        values = cards.report_cards(title, content, color=color)
+        responsible = recipients.responsible(directory, set(result["stores"]), names)
+        lead_values = cards.with_operator_line(values, cards.operator_line(*responsible))
+        attachment = save_book(settings, lane, lambda: report_book(lane, result, content, now, title=title,
+                                                                   responsible=responsible), now)
+        files = [attachment["name"]] if attachment else []
+        plans = _mention_operators(plans, settings, routing_data, directory, config, lane, set(result["stores"]), names)
+        ids = []
+        for delivery in plans:
+            ids += _queue_message(db, lane, day, delivery, _for(delivery, lane, values, lead_values), attachment, now, extra)
     db.flush()
     comparison = {"previous_window": result["previous_window"]} if lane == "review" else {}
     _receipt(db, lane, "SUCCEEDED", now, day=day, outbox_ids=ids, cards=len(values), stores=result["stores"],
@@ -590,13 +638,22 @@ def preview(settings, lane, *, now, db, runner=None, config=None):
                                             "workbook": book}
     color = "blue" if lane == "daily" else ("orange" if result["stores"] else "green")
     title = _title(lane, result)
-    values = cards.report_cards(title, result["content"], color=color)
-    responsible = recipients.responsible(directory, set(result["stores"]), names)
-    comparison = {"previous_window": result["previous_window"]} if lane == "review" else {}
+    content = result["content"]
+    affected = set(result["stores"])
+    if lane == "review":
+        layout = _review_layout(result, directory, names, title)
+        values, content = layout.cards, layout.workbook_text
+        responsible = None
+        comparison = {"previous_window": result["previous_window"], "review_pages": layout.labels}
+        affected = {pid for _, profiles in layout.scopes for pid in profiles}
+    else:
+        values = cards.report_cards(title, content, color=color)
+        responsible = recipients.responsible(directory, affected, names)
+        comparison = {}
     return values, {**info, "report_date": result["report_date"], "window": result["window"], **comparison,
                     "stores": len(result["stores"]),
-                    "audience": _audience(settings, directory, set(result["stores"]), names),
-                    "workbook": report_book(lane, result, result["content"], now, title=title,
+                    "audience": _audience(settings, directory, affected, names),
+                    "workbook": report_book(lane, result, content, now, title=title,
                                             responsible=responsible)}
 
 
@@ -630,15 +687,22 @@ def queue_test(db, settings, lane, values, *, now, preview_id, stores, to_group,
     if group is not None and mention and stores:
         mentions = recipients.operator_mentions(settings, routing_data, directory, set(stores))
         if mentions:
-            group = recipients.with_operator_mentions(group, mentions, stores)
-    marked = cards.test_copies(values)
-    # Like the real lead copies, a lead's test copy names the operators of these stores.
-    lead_marked = cards.with_operator_line(marked, cards.operator_line(*recipients.responsible(
-        directory, set(stores), stores)))
-    attachment = save_book(settings, "tests", book, now)
+            group = recipients.with_operator_mentions(group, mentions, None if lane == "review" else stores)
+    marked = cards.test_copies(values, reserve=0 if lane == "review" else cards.MENTION_RESERVE)
+    lead_marked = marked if lane == "review" else cards.with_operator_line(
+        marked, cards.operator_line(*recipients.responsible(directory, set(stores), stores)))
+    attachment = save_book(settings, "tests", book, now) if leads or lane != "review" else None
     extra = {"jx_test": True, "jx_test_mentions": bool(mentions), "jx_profiles": sorted(stores, key=int)}
     ids, cards_queued, files = [], 0, 0
     for delivery in ([group] if group else []) + leads:
+        if delivery is group and lane == "review":
+            notice = _enqueue(db, lane, preview_id, delivery, _review_notice(), now,
+                              {"jx_test": True, "jx_test_mentions": bool(mentions), "jx_review_notice": True},
+                              scope="test:review")
+            if notice:
+                ids.append(notice)
+                cards_queued += 1
+            continue
         queued = _enqueue_cards(db, lane, preview_id, delivery, _for(delivery, lane, marked, lead_marked), now, extra,
                                 scope=f"test:{lane}")
         if queued:

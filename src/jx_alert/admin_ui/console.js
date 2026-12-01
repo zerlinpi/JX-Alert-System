@@ -730,11 +730,23 @@
       notice("preview-notice", stale ? "正在显示的是修改设置之前开始生成的预览；" + (running ? "完成后" : "") + "点「重新生成」可按当前设置重新预览。"
         : done && entry.reused ? `这是 ${formatTime(entry.finished_at)} 生成的预览，没有重新调用 DeepSeek；需要最新数据请点「重新生成」。` : "",
         stale ? "warn" : "");
-      const key = `${entry.job}:${entry.status}`;
+      const key = `${lane}:${entry.job}:${entry.status}`;
       if (drawer.rendered !== key) {
         drawer.rendered = key;
         const cards = result ? result.cards || [] : [];
-        $("preview-cards").replaceChildren(...(result ? (cards.length ? cards.map(renderCard) : [el("p", result.text || "没有内容。", "muted")]) : []));
+        const pages = lane === "review" ? result?.info?.review_pages : null;
+        const paginated = Array.isArray(pages) && pages.length > 1 && pages.length === cards.length
+          && pages.every((label) => typeof label === "string" && label.trim());
+        const picker = $("preview-operator");
+        $("preview-operator-field").hidden = !paginated;
+        picker.replaceChildren(...(paginated ? pages.map((label, index) => {
+          const option = el("option", label);
+          option.value = String(index);
+          return option;
+        }) : []));
+        const content = (paginated ? cards.slice(0, 1) : cards).map(renderCard);
+        if (result && !cards.length) content.push(el("p", result.text || "没有内容。", "muted"));
+        $("preview-cards").replaceChildren(...content);
         $("preview-text").textContent = result ? result.text || "" : "";
         $("preview-plain").hidden = !cards.length;
       }
@@ -746,21 +758,28 @@
     function renderTestSend(lane, entry, result) {
       const cards = result ? (result.cards || []).length : 0;
       $("test-send").disabled = !cards;
+      const review = lane === "review";
       const kind = lane === "daily" ? "company" : "ad";
       const known = Boolean(state.recipients);
       const names = known ? leadNames(state.recipients[kind]) : "";
-      $("test-lead-label").textContent = (lane === "daily" ? "总负责人" : "广告负责人") + (names ? `（${names}）` : known ? "（未设置）" : "");
+      const lead = lane === "daily" ? "总负责人" : "广告负责人";
+      $("test-group-label").textContent = review ? "群内提醒（无明细）" : "通知群";
+      $("test-lead-label").textContent = lead + (names ? `（${names}）` : known ? "（未设置）" : "");
       $("test-to-lead").disabled = known && !names;
       if (known && !names) $("test-to-lead").checked = false;
       const mentions = result && result.info ? result.info.mentions || [] : [];
-      $("test-mention-label").textContent = mentions.length ? "@ 对应运营：" + mentionText(mentions) : "@ 对应运营（这份预览没有可 @ 的运营）";
+      const mentionNames = review ? mentions.map((entry) => entry.name).join("、") : mentionText(mentions);
+      $("test-mention-label").textContent = mentions.length ? "@ 对应运营：" + mentionNames : "@ 对应运营（这份预览没有可 @ 的运营）";
       $("test-mention").disabled = !mentions.length;
       if (!mentions.length) $("test-mention").checked = false;
-      const sent = (entry.sent || []).map((name) => (name === "group" ? "通知群" : lane === "daily" ? "总负责人" : "广告负责人"));
+      const sent = (entry.sent || []).map((name) => (name === "group" ? (review ? "群内提醒" : "通知群") : lead));
+      const excel = result?.info?.excel ? "和 Excel 文件" : "";
+      const unsent = review ? `群里只发简短提醒。广告负责人私聊接收完整复盘${excel}。`
+        : "发送的就是上面这份预览" + (excel ? "和它的 Excel 文件" : "") + "，不会再调用 DeepSeek，也不计入定时发送。";
+      const sentLabel = review ? `测试已排队（${sent.join("、")}）` : `已发送测试到：${sent.join("、")}`;
       $("test-send-hint").textContent = !result ? "预览生成后可以发送测试。" : !cards ? "这份预览没有内容，无法发送测试。"
-        : sent.length ? `已发送测试到：${sent.join("、")}。同一份预览不会重复发给同一对象；需要新内容请「重新生成」。`
-          : "发送的就是上面这份预览" + (result.info && result.info.excel ? "和它的 Excel 文件" : "") +
-            "，不会再调用 DeepSeek，也不计入定时发送。";
+        : sent.length ? `${sentLabel}。同一份预览不会重复发给同一对象；需要新内容请「重新生成」。`
+          : unsent;
       if (drawer.attention && cards) {
         drawer.attention = false;
         $("test-send").classList.remove("lane-attention");
@@ -817,8 +836,16 @@
           ["安装时间", formatTime(installed.installed_at)]);
       }
       if (data.latest) {
-        entries.push(["官方最新", `${data.latest.release || "—"}（${data.latest.updated_at || "—"}）` +
-          (data.latest.outdated && data.latest.outdated.length ? `，可更新：${data.latest.outdated.join("、")}` : "，已是最新")]);
+        const latest = data.latest;
+        const changes = [["可新增", latest.added], ["可更新", latest.updated ?? latest.outdated],
+                         ["官方已移除", latest.removed]].filter(([, names]) => names?.length);
+        entries.push(["官方最新", `${latest.release || "—"}（${latest.updated_at || "—"}）` +
+          (installed && !changes.length ? "，可用 Skills 已是最新" : "")]);
+        for (const [label, names] of changes) entries.push([label, `${names.length} 个 · ${names.join("、")}`]);
+        if (latest.blocked?.length) {
+          const names = latest.blocked.map((skill) => `${skill.name}（${skill.tools.join("、")}）`);
+          entries.push(["暂不可安装", `${names.length} 个需要未接入工具 · ${names.join("、")}`]);
+        }
       }
       if (data.error) entries.push(["检查结果", data.error]);
       facts("skills-facts", entries);
@@ -1086,6 +1113,10 @@
     }
     $("preview-regenerate").addEventListener("click", (event) => {
       if (drawer.lane) requestPreview(drawer.lane, { fresh: true, button: event.currentTarget });
+    });
+    $("preview-operator").addEventListener("change", (event) => {
+      const card = previews[drawer.lane]?.result?.cards?.[event.currentTarget.value];
+      if (!$("preview-operator-field").hidden && card) $("preview-cards").replaceChildren(renderCard(card));
     });
     $("test-send-button").addEventListener("click", (event) => sendTest(event.currentTarget));
 

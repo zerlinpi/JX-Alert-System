@@ -24,7 +24,7 @@ const card = { schema: "2.0", header: { template: "blue", title: { content: "Spa
       rows: [{ c0: "Campx", c1: "$4,034", c2: "高爽" }] }, { tag: "hr" }] } };
 const defaults = { daily: "日报默认说明", review: "复盘默认说明", hourly: "" };
 const lanes = { daily: { enabled: true, to_group: true, mention_operators: true, to_lead: true, prompt: "" },
-  review: { enabled: true, to_group: true, mention_operators: true, to_lead: true, to_operators: false, weekly: false, prompt: "" },
+  review: { enabled: true, to_group: true, mention_operators: true, to_lead: true, to_operators: true, weekly: false, prompt: "" },
   hourly: { enabled: true, to_group: true, mention_operators: true, to_lead: true, to_operators: false, start_hour: 9, end_hour: 24,
             high_spend: 30, low_spend: 10, min_clicks: 15, acos_high: 60, cvr_low: 5, acos_good: 20, min_orders_good: 2, prompt: "" } };
 const storeRows = () => [
@@ -43,9 +43,17 @@ const startedAt = new Date(Date.now() - 65000).toISOString();
 const doneResult = { cards: [card], text: "SparkX 广告日报",
   info: { profiles: 2, report_date: "2026-11-22", sparkx_calls: 5, seconds: 70, usage: { total_tokens: 183000, prompt_cache_hit_tokens: 102000 },
           mentions: [{ name: "高爽", stores: ["Campx"] }], excel: true } };
+const reviewNames = ["高爽", "皮泽霖", "复盘说明"];
+const reviewResult = { cards: reviewNames.map((name) => ({
+  ...card, header: { template: "orange", title: { content: name } },
+})), text: "高爽\n投放 A\n皮泽霖\n投放 B\n复盘说明",
+  info: { ...doneResult.info, review_pages: reviewNames } };
 const view = (id) => ({ job: id, ...jobs[id].state });
 // The Skills page as the server answers it: the official catalog with each Skill's state.
-const skillsView = (disabled) => ({ installed: { release: "v1.3.7", commit: "b72b914b8", installed_at: "2026-11-24T02:00:00Z" },
+let installedNewSkill = false;
+let disabledSkills = [];
+const skillsView = (disabled, latest = null) => ({
+  installed: { release: installedNewSkill ? "v1.4.1" : "v1.3.7", commit: "b72b914b8", installed_at: "2026-11-24T02:00:00Z" },
   skills: [{ name: "sparkx-query-ads-performance", version: "1.4.11", description: "Query metrics.", mcp_tools: ["get_ads_perf"], required: true }],
   catalog: [
     { name: "sparkx-query-ads-performance", version: "1.4.11", description: "Query metrics.", mcp_tools: ["get_ads_perf"], required: true,
@@ -56,11 +64,12 @@ const skillsView = (disabled) => ({ installed: { release: "v1.3.7", commit: "b72
       state: "missing_tools", tools: ["get_market_search_perf"] },
     { name: "sparkx-edit-ads", version: "1.3.0", description: "Edit.", mcp_tools: ["batch_update_ads"], required: true, write: true,
       state: writeOn ? "on" : "write_off", tools: writeOn ? [] : ["batch_update_ads"] },
+    ...(installedNewSkill ? [{ name: "sparkx-new-read", version: "1.0.0", state: "on", write: false, required: false }] : []),
     { name: "sparkx-future-tool", version: "0.1.0", description: "Needs a tool JX never offers.", mcp_tools: ["list_skills"], required: false,
       write: false, state: "unsupported", tools: ["list_skills"] }],
   choices: { revision: disabled.length ? "7".repeat(64) : "0".repeat(64), disabled },
   read_tools: ["get_ads_perf", "get_entity_metadata"], write_tools: ["batch_update_ads"], source: "SparkXAI/SparkXAI-MCP",
-  latest: null, error: null });
+  latest, error: null });
 // The 「广告写入」 switch and its audit log as the server answers them.
 let writeOn = false;
 const writesView = () => ({ revision: (writeOn ? "8" : "0").repeat(64), enabled: writeOn, updated_at: null,
@@ -94,7 +103,12 @@ const responses = {
     company: body.open_ids.map((id) => ({ id, name: id })) }),
   "GET /console/api/archive": () => ({ rows: [{ path: "daily/2026-11/广告日报_2026-11-24.xlsx", name: "广告日报_2026-11-24.xlsx",
     lane: "daily", lane_label: "08:30 日报", month: "2026-11", size: 12595, saved_at: "2026-11-25T00:31:00Z" }] }),
-  "POST /console/api/skills/choices": (body) => skillsView(body.disabled),
+  "POST /console/api/skills/choices": (body) => { disabledSkills = body.disabled; return skillsView(disabledSkills); },
+  "POST /console/api/skills/check": () => skillsView(disabledSkills, { release: "v1.4.1", updated_at: "2026-12-01",
+    added: ["sparkx-new-read"], updated: ["sparkx-edit-ads"], removed: ["sparkx-retired"],
+    outdated: ["sparkx-edit-ads", "sparkx-new-read"],
+    blocked: [{ name: "sparkx-future-tool", version: "0.1.0", tools: ["list_skills"] }] }),
+  "POST /console/api/skills/install": () => { installedNewSkill = true; return skillsView(disabledSkills); },
   "GET /console/api/reports": () => ({ revision: "2".repeat(64), updated_at: null, lanes, default_prompts: defaults, max_prompt: 4000 }),
   "POST /console/api/reports": (body) => ({ revision: "3".repeat(64), updated_at: "2026-11-24T01:00:00Z", lanes: body.lanes, default_prompts: defaults }),
   "POST /console/api/reports/preview": (body) => {
@@ -107,12 +121,14 @@ const responses = {
   },
   "POST /console/api/reports/test-send": (body) => {
     const sent = [...(body.to_group ? ["group"] : []), ...(body.to_lead ? ["lead"] : [])];
-    jobs[body.job].state.sent = sent;
-    return { status: "QUEUED", queued: 2, cards: 1, files: 1, mentions: body.mention ? 1 : 0, targets: sent, sent };
+    const job = jobs[body.job];
+    job.state.sent = sent;
+    const files = Number(job.lane !== "review" || body.to_lead);
+    return { status: "QUEUED", queued: 1 + files, cards: 1, files, mentions: body.mention ? 1 : 0, targets: sent, sent };
   },
   "GET /console/api/groups": () => ({ chat_id: "oc_reports", name: "日报群", revision: "1".repeat(64), chats: [{ id: "oc_reports", name: "日报群" }] }),
   "GET /console/api/sparkx": () => ({ revision: "0".repeat(64), configured: true, token_source: "console", endpoint: "https://mcp.sparkx.cn/mcp" }),
-  "GET /console/api/skills": () => skillsView([]),
+  "GET /console/api/skills": () => skillsView(disabledSkills),
   "GET /console/api/sparkx/write": () => writesView(),
   "POST /console/api/sparkx/write": (body) => { writeOn = body.enabled; return writesView(); },
   "POST /console/api/sparkx/test": () => ({ status: "OK", profile_count: 1, profiles: [{ profile_id: "101", name: "香港川页", country: "US", store_type: "seller" }] }),
@@ -131,7 +147,8 @@ const prefixes = {
     const job = jobs[id];
     job.polls += 1;
     if (!hold && job.state.status === "running") {
-      Object.assign(job.state, { status: "done", finished_at: new Date().toISOString(), result: JSON.parse(JSON.stringify(doneResult)) });
+      Object.assign(job.state, { status: "done", finished_at: new Date().toISOString(),
+        result: JSON.parse(JSON.stringify(job.lane === "review" ? reviewResult : doneResult)) });
     }
     return view(id);
   },
@@ -237,6 +254,10 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
     && saved.body.lanes.daily.mention_operators === true && !("ai" in saved.body.lanes.daily)]);
   checks.push(["saved form is clean", $("lanes-savebar").hidden]);
   checks.push(["mention switches on every lane", doc.querySelectorAll('#lanes-form input[name="mention_operators"]').length === 3]);
+  const reviewRoutes = doc.querySelector('[data-lane="review"] fieldset');
+  checks.push(["review routes label group as notice-only and allow scoped private delivery", reviewRoutes.textContent.includes("群内提醒（无明细）")
+    && reviewRoutes.textContent.includes("广告负责人（私聊，完整复盘）")
+    && reviewRoutes.querySelector('[name="to_operators"]').checked]);
 
   // Preview: runs in the background, survives closing the drawer, and is not generated twice.
   click(doc.querySelector('[data-preview="daily"]'));
@@ -256,7 +277,7 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
   click(doc.querySelector('[data-preview="daily"]'));
   await tick();
   checks.push(["reopening shows it without a new run", Object.keys(jobs).length === 1 && !$("preview-drawer").hidden
-    && $("preview-progress").hidden && $("preview-cards").querySelector("table") !== null
+    && $("preview-progress").hidden && $("preview-operator-field").hidden && $("preview-cards").querySelector("table") !== null
     && $("preview-cards").querySelector("strong").textContent === "全公司核心指标"
     && $("preview-notice").textContent.includes("没有重新调用 DeepSeek")
     && $("preview-info").textContent.includes("SparkX 查询 5 次") && $("preview-info").textContent.includes("Token 18.3 万（缓存命中 10.2 万）")]);
@@ -285,6 +306,29 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
   await tick(120);
   checks.push(["「测试发送」 opens the preview and focuses sending", !$("preview-drawer").hidden && $("preview-title").textContent === "预览 · 广告异常复盘"
     && doc.activeElement === $("test-send-button") && $("test-lead-label").textContent === "广告负责人（未设置）" && $("test-to-lead").disabled]);
+  const picker = $("preview-operator"), shown = () => [...$("preview-cards").querySelectorAll("header")].map((node) => node.textContent).join("、");
+  checks.push(["review opens on the first operator and labels the native selector", !$("preview-operator-field").hidden
+    && picker.labels[0].textContent.trim() === "选择运营"
+    && [...picker.options].map((option) => option.textContent).join("、") === "高爽、皮泽霖、复盘说明"
+    && picker.value === "0" && shown() === "高爽"]);
+  picker.focus();
+  picker.value = "1"; change(picker);
+  checks.push(["switching operator replaces the visible card and keeps keyboard focus", shown() === "皮泽霖" && doc.activeElement === picker
+    && $("preview-text").textContent.includes("投放 A\n皮泽霖\n投放 B")]);
+  checks.push(["review test labels group as notice-only and the lead as full private delivery", $("test-group-label").textContent === "群内提醒（无明细）"
+    && $("test-mention-label").textContent === "@ 对应运营：高爽"
+    && $("test-send-hint").textContent.includes("群里只发简短提醒。广告负责人私聊接收完整复盘和 Excel 文件。")]);
+  click($("test-send-button"));
+  await tick();
+  const groupOnly = last("POST /console/api/reports/test-send");
+  checks.push(["review's group test queues a single notice and displays queue status", groupOnly.body.to_group && !groupOnly.body.to_lead
+    && Object.keys(groupOnly.body).length === 4 && $("test-send-hint").textContent.startsWith("测试已排队（群内提醒）")
+    && [...$("toasts").children].some((node) => node.textContent.includes("测试消息已排队（1 张卡片）"))]);
+  picker.value = "2"; change(picker);
+  checks.push(["review's descriptive page is reachable last", shown() === "复盘说明"]);
+  click($("preview-regenerate"));
+  await tick(120);
+  checks.push(["a freshly generated review resets the selected page", picker.value === "0" && shown() === "高爽"]);
   doc.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" }));
   checks.push(["escape closes the drawer", $("preview-drawer").hidden && !locked()]);
   click(doc.querySelector('[data-lead="company"]'));
@@ -351,6 +395,18 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
   checks.push(["switching a skill off saves the choice", choice && JSON.stringify(choice.body.disabled) === JSON.stringify(["sparkx-weekly-ads-report"])
     && choice.body.revision === "0".repeat(64) && !skillBox("sparkx-weekly-ads-report").checked
     && $("skills-rows").textContent.includes("已停用")]);
+  click($("skills-check"));
+  await tick();
+  const skillFacts = $("skills-facts").textContent;
+  checks.push(["checking shows new, updated, removed, and blocked skills without installing", skillFacts.includes("可新增1 个 · sparkx-new-read")
+    && skillFacts.includes("可更新1 个 · sparkx-edit-ads") && skillFacts.includes("官方已移除1 个 · sparkx-retired")
+    && skillFacts.includes("暂不可安装1 个需要未接入工具 · sparkx-future-tool（list_skills）")
+    && skillBox("sparkx-new-read") === null && count("POST /console/api/skills/install") === 0]);
+  click($("skills-install"));
+  await tick();
+  checks.push(["install adds the official read skill, preserving choices and write safeguards", skillBox("sparkx-new-read").checked
+    && !skillBox("sparkx-weekly-ads-report").checked && skillBox("sparkx-edit-ads").disabled && !skillBox("sparkx-edit-ads").checked
+    && !skillBox("sparkx-future-tool").checked && skillBox("sparkx-future-tool").disabled]);
   click($("sparkx-test"));
   await tick();
   checks.push(["sparkx test", !$("sparkx-profiles-panel").hidden && $("sparkx-status").textContent.includes("授权 1 家")]);

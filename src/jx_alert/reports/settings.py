@@ -24,7 +24,7 @@ _REVISION = re.compile(r"[0-9a-f]{64}")
 DEFAULTS = {
     "daily": {"enabled": True, "to_group": True, "mention_operators": True, "to_lead": True, "prompt": ""},
     "review": {"enabled": True, "to_group": True, "mention_operators": True, "to_lead": True,
-               "to_operators": False, "weekly": False, "prompt": ""},
+               "to_operators": True, "weekly": False, "prompt": ""},
     "hourly": {"enabled": True, "to_group": True, "mention_operators": True, "to_lead": True,
                "to_operators": False, "start_hour": 9, "end_hour": 24, **HOURLY_DEFAULTS, "prompt": ""},
 }

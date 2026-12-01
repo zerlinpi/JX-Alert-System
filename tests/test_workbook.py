@@ -60,7 +60,7 @@ def test_table_cells_keep_numbers_as_numbers():
 def test_report_tables_become_sheets_named_by_their_headings():
     found = workbook.blocks(REVIEW_TEXT)
     tables = [block for block in found if block[0] == "table"]
-    assert [block[1] for block in tables] == ["二、异常店铺总览"]
+    assert [block[1] for block in tables] == ["二、异常店铺总览", "高花费零出单", "ACOS 明显恶化"]
     assert tables[0][2][-1] == "运营" and tables[0][2][0] == "店铺"  # 运营 moved last, as on the card
     assert ("text", "一、最严重", True) in found
 
@@ -75,7 +75,8 @@ def test_a_report_workbook_is_dated_valid_and_reproducible():
     files = parts(data)
     assert {"[Content_Types].xml", "_rels/.rels", "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/styles.xml",
             "xl/sharedStrings.xml", "xl/worksheets/sheet1.xml", "xl/worksheets/sheet2.xml", "docProps/core.xml"} <= set(files)
-    assert re.findall(r'<sheet name="([^"]+)"', files["xl/workbook.xml"]) == ["完整内容", "二、异常店铺总览"]
+    assert re.findall(r'<sheet name="([^"]+)"', files["xl/workbook.xml"]) == [
+        "完整内容", "二、异常店铺总览", "高花费零出单", "ACOS 明显恶化"]
     assert "_xlnm._FilterDatabase" in files["xl/workbook.xml"] and "'二、异常店铺总览'!$A$1:$H$3" in files["xl/workbook.xml"]
     text = strings(files)
     assert text[0] == "广告异常复盘 · 2026-11-22 对比前 7 日日均" and "统计日（美西）：2026-11-22" in text

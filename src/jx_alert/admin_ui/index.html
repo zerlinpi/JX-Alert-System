@@ -131,7 +131,7 @@
         </div>
 
         <h2 class="section-title">通知</h2>
-        <p class="muted section-note">每条日报、复盘和实时监控消息后面都附带同内容的 Excel 文件（文件名带日期），发给这条消息的同一批接收人；文件保存在服务器，可在「发送记录 → Excel 存档」下载。</p>
+        <p class="muted section-note">日报和实时监控附带 Excel。复盘明细与 Excel 通过私聊发送，广告负责人收完整复盘，运营收自己负责的店铺。管理员可在「发送记录 → Excel 存档」下载。</p>
         <form id="lanes-form" class="lanes" autocomplete="off" novalidate>
           <section class="panel lane" data-lane="daily" aria-labelledby="lane-daily-title">
             <div class="panel-head"><div><h2 id="lane-daily-title">08:30 广告日报</h2>
@@ -160,9 +160,9 @@
               <label class="switch"><input type="checkbox" name="enabled" role="switch"><span class="switch-track" aria-hidden="true"></span><span class="switch-text">开启</span></label></div>
             <div class="panel-body lane-grid">
               <fieldset class="field-group"><legend>发送给</legend>
-                <label class="check"><input type="checkbox" name="to_group">通知群</label>
-                <label class="check"><input type="checkbox" name="mention_operators">群内 @ 出问题店铺的运营</label>
-                <label class="check"><input type="checkbox" name="to_lead">广告负责人（私聊）</label>
+                <label class="check"><input type="checkbox" name="to_group">群内提醒（无明细）</label>
+                <label class="check"><input type="checkbox" name="mention_operators">在群提醒中 @ 对应运营</label>
+                <label class="check"><input type="checkbox" name="to_lead">广告负责人（私聊，完整复盘）</label>
                 <label class="check"><input type="checkbox" name="to_operators">运营私聊（只含其店铺）</label></fieldset>
               <fieldset class="field-group"><legend>频率</legend>
                 <label class="check"><input type="checkbox" name="weekly">仅每周一发送</label></fieldset>
@@ -170,7 +170,7 @@
                 <span class="muted prompt-state" data-prompt-state="review"></span>
                 <button type="button" class="button ghost small" data-reset-prompt="review">恢复默认</button></div>
                 <textarea id="prompt-review" name="prompt" rows="10" maxlength="4000" spellcheck="false"></textarea>
-                <p class="hint">时间窗口、店铺范围、输出格式（「运营」列放最后）和 @ 运营所需的信息由系统自动附加。
+                <p class="hint">系统按店铺映射归组，每页先显示运营和活动表格，最后显示复盘说明。
                   SparkX 返回的数据和官方 Skill 的要求优先，这里的任务说明是第二优先级。</p></div>
             </div>
             <div class="panel-foot"><span class="preview-state" data-preview-state="review"></span>
@@ -245,6 +245,7 @@
               <span class="badge" id="skills-badge"></span></div>
             <div class="panel-body">
               <dl class="facts" id="skills-facts"></dl>
+              <p class="hint">检查更新后可安装新增的官方 Skill。已保存的启停选择会保留。</p>
               <div class="actions-end"><button type="button" class="button secondary" id="skills-check">检查更新</button>
                 <button type="button" class="button primary" id="skills-install">安装 / 更新</button></div>
             </div>
@@ -378,6 +379,10 @@
           <span id="preview-progress-text">DeepSeek 正在调用 SparkX 查询并撰写…</span></div>
         <div id="preview-notice" class="notice" role="status" hidden></div>
         <div id="preview-error" class="notice error" role="alert" hidden></div>
+        <div class="field preview-operator" id="preview-operator-field" hidden>
+          <label for="preview-operator">选择运营</label>
+          <select id="preview-operator" aria-controls="preview-cards"></select>
+        </div>
         <div id="preview-cards" class="preview-cards"></div>
         <details id="preview-plain" hidden><summary>纯文本</summary><pre id="preview-text"></pre></details>
       </div>
@@ -386,7 +391,7 @@
         <fieldset class="test-send" id="test-send" disabled>
           <legend class="sr-only">发送测试</legend>
           <span class="test-send-title" aria-hidden="true">发送测试到</span>
-          <label class="check"><input type="checkbox" id="test-to-group" checked><span>通知群</span></label>
+          <label class="check"><input type="checkbox" id="test-to-group" checked><span id="test-group-label">通知群</span></label>
           <label class="check"><input type="checkbox" id="test-to-lead"><span id="test-lead-label">负责人</span></label>
           <label class="check"><input type="checkbox" id="test-mention"><span id="test-mention-label">@ 对应运营</span></label>
           <button type="button" class="button primary" id="test-send-button">发送测试</button>

@@ -11,6 +11,7 @@ from sqlalchemy import select
 
 from conftest import AD_LEAD, GROUP_CHAT, LEAD, write_private
 from jx_alert.ai.deepseek import DeepSeekError
+from jx_alert.notifications.cards import plain_text
 from jx_alert.notifications.outbox import NotificationOutbox
 from jx_alert.reports import cards, lanes
 from jx_alert.reports import settings as lane_settings
@@ -53,7 +54,7 @@ def test_every_lane_is_on_by_default_and_reaches_the_group():
     defaults = lane_settings.DEFAULTS
     assert all(defaults[lane]["enabled"] and defaults[lane]["to_group"] and defaults[lane]["to_lead"]
                and defaults[lane]["mention_operators"] for lane in lane_settings.LANES)
-    assert not defaults["review"]["to_operators"] and not defaults["hourly"]["to_operators"]
+    assert defaults["review"]["to_operators"] and not defaults["hourly"]["to_operators"]
     assert all(defaults[lane]["prompt"] == "" for lane in lane_settings.LANES)  # empty = built-in default text
 
 
@@ -115,7 +116,7 @@ def test_review_still_notifies_when_no_operator_is_mapped(settings, session_fact
         result = lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner_for())
         db.commit()
         assert result["status"] == "QUEUED"
-        assert routes(db) == [("jx_review_group", GROUP_CHAT, []), ("jx_review_lead", AD_LEAD, [])]
+        assert routes(db) == [("jx_review_lead", AD_LEAD, []), ("jx_review_group", GROUP_CHAT, [])]
         text = json.dumps(rows(db)[0].payload["card"], ensure_ascii=False)
         assert "未映射运营" in text and "JX_STORES" not in text
         assert rows(db)[0].payload["card"]["header"]["template"] == "orange"
@@ -125,24 +126,30 @@ def test_review_still_notifies_when_no_operator_is_mapped(settings, session_fact
         assert receipt.metadata_json["previous_window"] == ["2026-11-15", "2026-11-21"]
 
 
-def test_review_group_message_mentions_the_operators_of_affected_stores(settings, session_factory):
+def test_review_group_message_mentions_only_operators_with_a_private_copy_and_shows_no_data(settings, session_factory):
     map_operators(settings, {"101": ("ou_op1", "皮泽霖"), "102": ("ou_op2", "高爽"), "104": ("ou_op1", "皮泽霖")})
     with session_factory() as db:
         lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner_for())
         db.commit()
-        group, lead = rows(db)
-        assert group.payload["delivery"]["open_ids"] == ["ou_op1", "ou_op2"]
-        # 104 is not named by the review, so it is not a reason to mention anyone.
+        first, second, _, _, group = rows(db)
+        assert routes(db) == [("jx_review_lead", AD_LEAD, []), ("jx_review_lead", AD_LEAD, []),
+                              ("jx_review_operator", "ou_op1", []), ("jx_review_operator", "ou_op2", []),
+                              ("jx_review_group", GROUP_CHAT, ["ou_op1", "ou_op2"])]
         assert group.payload["delivery"]["mentions"] == {"ou_op1": ["101"], "ou_op2": ["102"]}
-        assert group.payload["delivery"]["mention_names"] == {"101": "香港川页", "102": "Campx"}
-        assert lead.payload["delivery"]["open_ids"] == [] and len(rows(db)) == 2  # private operator copies are off
-        # The Excel copies never @ anyone.
+        assert first_line(first) == "**皮泽霖**" and first_line(second) == "**高爽**"
         assert all(row.payload["delivery"]["open_ids"] == [] for row in rows(db, excel=True))
-        overview = next(element for element in group.payload["card"]["body"]["elements"] if element["tag"] == "table")
-        # The model wrote 运营 as the second column; the card shows it last.
-        assert [column["display_name"] for column in overview["columns"]][-1] == "运营"
-        assert overview["rows"][0]["c0"] == "香港川页" and overview["rows"][0]["c6"] == "未映射运营"
-    assert lanes.mention_plan(settings, group.payload) == (["ou_op1", "ou_op2"], {"ou_op1": "香港川页", "ou_op2": "Campx"})
+        assert not any(row.chat_id == GROUP_CHAT for row in rows(db, excel=True))
+        grid = first.payload["card"]["body"]["elements"][1]
+        assert [column["display_name"] for column in grid["columns"]] == ["店铺", "广告活动", "异常", "关键数据"]
+        assert grid["rows"][0]["c0"] == "香港川页" and grid["rows"][0]["c1"] == "SP-Auto"
+        assert "复盘说明" not in plain_text(first.payload["card"])
+        second_text = plain_text(second.payload["card"])
+        assert second_text.index("SP-Exact") < second_text.index("复盘说明")
+        assert plain_text(group.payload["card"]) == "广告异常复盘\n请关注本次复盘。"
+        assert lanes.delivery_blocked(settings, group.idempotency_key, group.payload, SEND) is None
+    assert lanes.mention_plan(settings, group.payload) == (["ou_op1", "ou_op2"], {})
+    map_operators(settings, {"102": ("ou_op1", "皮泽霖")})
+    assert lanes.mention_plan(settings, group.payload) == (["ou_op1"], {})
 
 
 def test_daily_report_mentions_the_operators_of_the_stores_it_flags(settings, session_factory):
@@ -171,19 +178,18 @@ def excel_strings(settings, row):
 
 
 def test_a_leads_private_copy_names_the_operators_of_the_flagged_stores(settings, session_factory):
-    """Owner (Nov 26 2026): the group copy @-mentions the operators; the private lead copy names them."""
+    """Review lead copies carry the same separate operator pages, including unmapped stores."""
     map_operators(settings, {"102": ("ou_op2", "高爽")})
     with session_factory() as db:
         lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner_for())
         db.commit()
-        group, lead = rows(db)
-        assert first_line(lead) == "对应运营：高爽（Campx）；未映射运营：香港川页"
-        assert first_line(group) != first_line(lead)  # the group copy gets its @-line at send time instead
-        assert lanes.send_mentions(settings, lead.payload) == []  # naming is not mentioning
-        group_body, lead_body = (row.payload["card"]["body"]["elements"] for row in (group, lead))
-        assert lead_body[1:] == group_body  # nothing else differs
-        # The shared Excel copy carries the same line, as plain text.
-        assert "对应运营：高爽（Campx）；未映射运营：香港川页" in excel_strings(settings, rows(db, excel=True)[1])
+        lead_mapped, lead_unmapped = [row for row in rows(db) if row.chat_id == AD_LEAD]
+        assert first_line(lead_mapped) == "**高爽**" and first_line(lead_unmapped) == "**未映射运营**"
+        assert lanes.send_mentions(settings, lead_mapped.payload) == []
+        exported = excel_strings(settings, rows(db, excel=True)[0])
+        assert exported.index("高爽") < exported.index("SP-Exact") < exported.index("未映射运营")
+        assert exported.index("未映射运营") < exported.index("SP-Auto") < exported.index("复盘说明")
+        assert not any(line.startswith("对应运营：") for line in exported)
 
 
 def test_hourly_lead_copies_name_the_operators_too(settings, session_factory):
@@ -228,25 +234,22 @@ def test_operators_outside_the_group_are_not_mentioned(settings, session_factory
 def test_optional_private_operator_copies_hold_only_their_stores(settings, session_factory):
     enable(settings, review={"to_operators": True})
     map_operators(settings, {"101": ("ou_op1", "皮泽霖"), "102": ("ou_op2", "高爽")})
-    asked = []
-
-    def scoper(settings_, text, names):
-        asked.append(names)
-        return f"只含 {names[0]} 的复盘。" if names[0] == "香港川页" else None
-
     with session_factory() as db:
-        lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner_for(), scoper=scoper)
+        calls = []
+        lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner_for(calls=calls))
         db.commit()
-        queued = rows(db)
-        assert [(row.payload["delivery"]["role"], row.chat_id) for row in queued] == [
-            ("jx_review_group", GROUP_CHAT), ("jx_review_lead", AD_LEAD), ("jx_review_operator", "ou_op1")]
-        assert asked == [["香港川页"], ["Campx"]]  # 高爽's copy had nothing left, so none was queued
-        assert "只含 香港川页 的复盘" in json.dumps(queued[2].payload["card"], ensure_ascii=False)
-        assert queued[2].payload["delivery"]["profiles"] == ["101"]
-        # The operator's Excel holds their own copy (its own file), the others share the full one.
-        assert files(db) == [("jx_review_group", GROUP_CHAT, "广告异常复盘_2026-11-22.xlsx"),
-                             ("jx_review_lead", AD_LEAD, "广告异常复盘_2026-11-22.xlsx"),
-                             ("jx_review_operator", "ou_op1", "广告异常复盘_2026-11-22_皮泽霖.xlsx")]
+        private = [row for row in rows(db) if row.payload["delivery"]["role"] == "jx_review_operator"]
+        assert calls == ["review"] and [row.chat_id for row in private] == ["ou_op1", "ou_op2"]
+        for row, pid, found, excluded in ((private[0], "101", "SP-Auto", "SP-Exact"),
+                                           (private[1], "102", "SP-Exact", "SP-Auto")):
+            assert row.payload["delivery"]["profiles"] == [pid]
+            card = plain_text(row.payload["card"])
+            assert found in card and excluded not in card and "复盘说明" not in card
+        assert files(db) == [("jx_review_lead", AD_LEAD, "广告异常复盘_2026-11-22.xlsx"),
+                             ("jx_review_operator", "ou_op1", "广告异常复盘_2026-11-22_皮泽霖.xlsx"),
+                             ("jx_review_operator", "ou_op2", "广告异常复盘_2026-11-22_高爽.xlsx")]
+        exported = excel_strings(settings, rows(db, excel=True)[1])
+        assert "SP-Auto" in exported and "SP-Exact" not in exported
 
 
 def test_review_preview_and_excel_show_one_marketplace_day_and_its_baseline(settings, session_factory):
@@ -254,6 +257,7 @@ def test_review_preview_and_excel_show_one_marketplace_day_and_its_baseline(sett
         values, info = lanes.preview(settings, "review", now=SEND, db=db, runner=runner_for())
         assert rows(db) == []
     assert info["report_date"] == "2026-11-22" and info["previous_window"] == ["2026-11-15", "2026-11-21"]
+    assert info["review_pages"] == ["未映射运营"]
     assert values[0]["header"]["title"]["content"] == "广告异常复盘 · 2026-11-22 对比前 7 日日均"
     filename, data = info["workbook"]
     assert filename == "广告异常复盘_2026-11-22"
@@ -263,13 +267,62 @@ def test_review_preview_and_excel_show_one_marketplace_day_and_its_baseline(sett
     assert "前 7 日基准日期（美西）：2026-11-15 ~ 2026-11-21" in strings
 
 
+def test_a_review_test_send_shares_full_pages_and_excel_only_with_the_lead(settings, session_factory):
+    map_operators(settings, {"101": ("ou_op1", "皮泽霖"), "102": ("ou_op2", "高爽")})
+    with session_factory() as db:
+        values, info = lanes.preview(settings, "review", now=SEND, db=db, runner=runner_for())
+        assert info["review_pages"] == ["皮泽霖", "高爽"]
+        result = lanes.queue_test(db, settings, "review", values, now=SEND, preview_id="review-pages",
+                                  stores=info["audience"]["stores"], to_group=True, to_lead=True, mention=True,
+                                  book=info["workbook"])
+        assert result["cards"] == 3 and result["mentions"] == 2 and result["files"] == 1
+        notice, *private = rows(db)
+        assert plain_text(notice.payload["card"]) == "广告异常复盘\n请关注本次复盘。"
+        assert lanes.delivery_blocked(settings, notice.idempotency_key, notice.payload, SEND) is None
+        assert lanes.mention_plan(settings, notice.payload) == (["ou_op1", "ou_op2"], {})
+        assert [row.payload["card"] for row in private] == values
+        assert files(db) == [("jx_review_lead", AD_LEAD, "广告异常复盘_2026-11-22.xlsx")]
+
+
 def test_a_lead_who_also_operates_a_store_gets_one_private_message(settings, session_factory):
     enable(settings, review={"to_operators": True})
     map_operators(settings, {"101": (AD_LEAD, "广告主管")})
     with session_factory() as db:
-        lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner_for(), scoper=lambda *a: "x")
+        lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner_for())
         db.commit()
-        assert routes(db) == [("jx_review_group", GROUP_CHAT, [AD_LEAD]), ("jx_review_lead", AD_LEAD, [])]
+        assert routes(db) == [("jx_review_lead", AD_LEAD, []), ("jx_review_lead", AD_LEAD, []),
+                              ("jx_review_group", GROUP_CHAT, [])]
+        assert len([copy for copy in files(db) if copy[1] == AD_LEAD]) == 1
+
+
+def test_review_send_blocks_legacy_group_details_even_during_the_window(settings):
+    group = {"role": "jx_review_group", "receive_id": GROUP_CHAT, "receive_id_type": "chat_id"}
+    payload = {"jx_lane": "review", "jx_day": "2026-11-24", "delivery": group, "jx_created_at": SEND.isoformat()}
+    full = cards.report_cards("广告异常复盘", "包含全部运营明细")[0]
+    for leak in ({"card": full}, {"transport": lanes.FILE_TRANSPORT},
+                 {"card": full, "jx_review_notice": True}, {"card": full, "jx_test": True}):
+        assert "明细不发送" in lanes.delivery_blocked(settings, "jx:review:2026-11-24:old", {**payload, **leak}, SEND)
+    old_operator = {**payload, "delivery": {"role": "jx_review_operator"}}
+    assert "此运营私聊不发送" in lanes.delivery_blocked(settings, "jx:review:2026-11-24:old", old_operator, SEND)
+
+
+def test_review_can_turn_group_and_lead_destinations_off_independently(settings, session_factory):
+    map_operators(settings, {"101": ("ou_op1", "皮泽霖")})
+    enable(settings, review={"to_group": False, "to_lead": False})
+    with session_factory() as db:
+        result = lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner_for())
+        assert result["status"] == "QUEUED" and routes(db) == [("jx_review_operator", "ou_op1", [])]
+    enable(settings, review={"to_operators": False})
+    with session_factory() as db:
+        now = SEND + timedelta(days=1)
+        assert lanes.queue_morning_lane(db, settings, "review", now=now, runner=runner_for())["status"] == "NO_RECIPIENT"
+    enable(settings, review={"to_group": True})
+    with session_factory() as db:
+        lanes.queue_morning_lane(db, settings, "review", now=now, runner=runner_for())
+        cards_today = [row for row in rows(db) if row.payload.get("jx_day") == "2026-11-25"]
+        assert len(cards_today) == 1 and cards_today[0].chat_id == GROUP_CHAT
+        assert not any(row.payload.get("jx_day") == "2026-11-25" for row in rows(db, excel=True))
+        assert plain_text(cards_today[0].payload["card"]) == "广告异常复盘\n请关注本次复盘。"
 
 
 @pytest.mark.parametrize("error,code", [(SparkXError("SPARKX_RATE_LIMITED"), "SPARKX_RATE_LIMITED"),
@@ -290,11 +343,11 @@ def test_a_long_report_is_split_and_only_the_first_card_mentions(settings, sessi
     map_operators(settings, {"101": ("ou_op1", "皮泽霖")})
     table = "| 店铺 | 花费 |\n|---|---|\n| 香港川页 | $1 |\n"
     long_text = "\n\n".join(f"**第 {index} 节**\n{table}" for index in range(7)) + "\n"
-    results = {"review": lane_result("review", content=long_text, stores=["101"])}
+    results = {"daily": lane_result("daily", content=long_text, stores=["101"])}
     with session_factory() as db:
-        lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner_for(results))
+        lanes.queue_morning_lane(db, settings, "daily", now=SEND, runner=runner_for(results))
         db.commit()
-        group = [row for row in rows(db) if row.payload["delivery"]["role"] == "jx_review_group"]
+        group = [row for row in rows(db) if row.payload["delivery"]["role"] == "jx_daily_group"]
         assert len(group) == 2 and group[0].payload["card"]["header"]["title"]["content"].endswith("（1/2）")
         assert group[0].payload["delivery"]["open_ids"] == ["ou_op1"] and group[1].payload["delivery"]["open_ids"] == []
         assert group[1].idempotency_key.endswith(":1")
@@ -380,9 +433,10 @@ def test_recipient_changes_block_older_frozen_messages(settings, session_factory
     enable(settings, review={"to_operators": True})
     map_operators(settings, {"102": ("ou_op2", "高爽")})
     with session_factory() as db:
-        lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner_for(), scoper=lambda *a: "Campx 复盘")
+        lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner_for())
         db.commit()
-        group_row, lead_row, operator_row = rows(db)
+        cards_by_role = {row.payload["delivery"]["role"]: row for row in rows(db)}
+        group_row, lead_row, operator_row = (cards_by_role[f"jx_review_{role}"] for role in ("group", "lead", "operator"))
     for row in (group_row, lead_row, operator_row):
         assert lanes.delivery_blocked(settings, row.idempotency_key, row.payload, SEND) is None
     changed = copy.deepcopy(routing)

@@ -251,7 +251,7 @@ def with_operator_line(values, line):
 
 # ---------------------------------------------------------------- console test sends
 
-def test_copies(values):
+def test_copies(values, *, reserve=MENTION_RESERVE):
     """The previewed cards for a test send, unchanged (owner, Nov 2026: no 测试 wording in the message).
 
     Each copy must still fit Feishu's card limit, the first one with room for the @-mention line.
@@ -259,7 +259,7 @@ def test_copies(values):
     copies = []
     for index, value in enumerate(values):
         card = copy.deepcopy(value)
-        if not card_fits(card, MENTION_RESERVE if index == 0 else 0):
+        if not card_fits(card, reserve if index == 0 else 0):
             raise ValueError("test card does not fit")
         copies.append(card)
     return copies

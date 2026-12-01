@@ -87,7 +87,7 @@ def test_overview_and_csrf_protected_writes(console, settings):
     assert re.fullmatch(r"[0-9a-f]{64}", overview["csrf"])
     reports = console.get("/console/api/reports").json()
     lanes = reports["lanes"]
-    assert lanes["review"]["mention_operators"] is True and lanes["review"]["to_operators"] is False
+    assert lanes["review"]["mention_operators"] is True and lanes["review"]["to_operators"] is True
     assert "高花费零出单" in reports["default_prompts"]["review"] and reports["max_prompt"] == 4000
     lanes["hourly"]["mention_operators"] = False
     lanes["daily"]["prompt"] = "重点看 TACOS"
@@ -223,18 +223,18 @@ def test_a_finished_preview_can_be_sent_as_a_test(console, session_factory, sett
     body = {"job": job, "to_group": True, "to_lead": True, "mention": False}
     sent = console.post("/console/api/reports/test-send", json=body, headers=headers)
     assert sent.status_code == 200 and sent.json()["status"] == "QUEUED" and sent.json()["sent"] == ["group", "lead"]
-    assert sent.json()["cards"] == 2 and sent.json()["files"] == 2
+    assert sent.json()["cards"] == 2 and sent.json()["files"] == 1
     with session_factory() as db:
         queued = db.query(NotificationOutbox).order_by(NotificationOutbox.id).all()
-        # Each card is followed by its Excel copy, to the same recipient.
+        # Only the private full review is followed by an Excel copy.
         assert [(row.payload["delivery"]["role"], row.payload["transport"]) for row in queued] == [
-            ("jx_review_group", "app"), ("jx_review_group", "app_file"), ("jx_review_lead", "app"),
-            ("jx_review_lead", "app_file")]
+            ("jx_review_group", "app"), ("jx_review_lead", "app"), ("jx_review_lead", "app_file")]
         assert all(row.idempotency_key.startswith(f"jx:test:review:{job}:") for row in queued)
         # Owner (Nov 2026): no 测试 wording in the message or the file; the keys and folder tell it apart.
         title = queued[0].payload["card"]["header"]["title"]["content"]
         assert title.startswith("广告异常复盘") and "测试" not in title
-        excel = queued[1].payload["file"]
+        assert queued[0].payload["jx_review_notice"] is True
+        excel = queued[2].payload["file"]
         assert excel["name"] == "广告异常复盘_2026-11-22.xlsx" and excel["path"].startswith("tests/")
     assert console.post("/console/api/reports/test-send", json=body, headers=headers).json()["status"] == "ALREADY_QUEUED"
     assert wait_for(console, job)["sent"] == ["group", "lead"]

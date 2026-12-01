@@ -63,20 +63,22 @@
   order value (the Skill's allowed spend per order T) and type (owner, Nov 2026).
   Review suggestions keep their numeric bids for campaigns outside managed groups
   (owner, Nov 2026); managed-group campaigns get group-level advice only.
-- Recipients: every lane goes to the report group; the 总负责人 (one or more)
-  also receive the 08:30 daily report and the 广告负责人 (one or more) the review
-  and hourly alerts privately, each row labelled with its operator (the 运营
-  column is always the last column). Every lane message is followed by its Excel
-  copy (same content, dated, kept in `data/reports/`) to exactly the same
-  recipients (owner, Nov 2026); its first sheet holds the whole message, every
-  table with all its rows, because the owner reads the tables in the file (Nov 26
-  2026). A lead's private copy names the operators of the affected stores in its
-  first line (「对应运营：…；未映射运营：…」, no @). The owner set all lanes on by default: stores without an operator
-  are still notified (labelled 未映射运营, nobody @-mentioned); once operators are
-  mapped, the group message @-mentions only the operators of the affected stores
-  (daily: stores the report flags; review: anomalies; hourly: new alerts), naming
-  their stores. Private operator copies are optional. Never route to or mention
-  guessed people.
+- Recipients: the report group receives the daily and hourly cards and their Excel
+  copies when enabled. The 总负责人 receives the daily report privately and the
+  广告负责人 receives hourly alerts privately. Daily and hourly tables keep 运营
+  last, lead copies name the affected operators first, and group @ mentions use
+  the mapped operators of affected stores.
+- Review access and layout (owner, Dec 1 2026): the administrator console and the
+  configured 广告负责人 see all review pages. Start each page with the operator's name
+  and their ads, then put shared explanations at the end. Use one card per operator
+  in Feishu, continuing only when necessary. Operators receive only their mapped
+  affected stores in private, including their scoped Excel. Optional group reminders
+  carry neither review data nor Excel, including test sends. Keep the review and
+  each destination independently switchable. Unmapped stores stay in the full
+  review. Recheck every operator's current mapping before sending. Never route to
+  or mention guessed people.
+- Dated Excel copies are archived in `data/reports/`. The first sheet holds the
+  message and complete detail for the recipient, with all table rows.
 - Owner decisions (Nov 2026): SparkX's returned data and the requirements of its
   official Skills and `meta.hint` come first; JX's own task texts and output rules
   come second and give way on conflict. Texts are lean: conclusions, data and
