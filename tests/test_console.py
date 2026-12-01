@@ -235,7 +235,7 @@ def test_a_finished_preview_can_be_sent_as_a_test(console, session_factory, sett
         title = queued[0].payload["card"]["header"]["title"]["content"]
         assert title.startswith("广告异常复盘") and "测试" not in title
         excel = queued[1].payload["file"]
-        assert excel["name"] == "广告异常复盘_2026-11-16至2026-11-22.xlsx" and excel["path"].startswith("tests/")
+        assert excel["name"] == "广告异常复盘_2026-11-22.xlsx" and excel["path"].startswith("tests/")
     assert console.post("/console/api/reports/test-send", json=body, headers=headers).json()["status"] == "ALREADY_QUEUED"
     assert wait_for(console, job)["sent"] == ["group", "lead"]
     deliveries = console.get("/console/api/deliveries").json()["rows"]

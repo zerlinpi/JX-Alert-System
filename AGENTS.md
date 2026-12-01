@@ -56,8 +56,10 @@
   changes ads only in write mode, as described above.
 - The owner set every store's report timezone to `America/Los_Angeles`. Daily
   reports use the latest completed day; recent sales and orders are provisional
-  (7–14 day attribution). Reviews compare the last 7 days with the 7 days before
-  and judge each candidate campaign by its main product's own 30-day baseline,
+  (7–14 day attribution). Reviews compare that one completed day with the
+  preceding seven complete days (daily averages for amounts and counts;
+  ratios from period totals), excluding the review day. They judge each
+  candidate campaign by its main product's own separate 30-day history,
   order value (the Skill's allowed spend per order T) and type (owner, Nov 2026).
   Review suggestions keep their numeric bids for campaigns outside managed groups
   (owner, Nov 2026); managed-group campaigns get group-level advice only.

@@ -166,7 +166,7 @@ class PreviewJobs:
                 return key, True, job["signature"] == signature
             done = [(key, job) for key, job in own if job["status"] == "done" and job["signature"] == signature]
             if done and not fresh:
-                key, _ = max(done, key=lambda item: item[1]["done"])
+                key, _ = max(reversed(done), key=lambda item: item[1]["done"])
                 return key, True, True
             busy = [job for job in self._jobs.values() if job["status"] == "running"]
             if busy:
@@ -214,7 +214,7 @@ class PreviewJobs:
             own = [(key, job) for key, job in self._jobs.items() if job["lane"] == lane]
             if not own:
                 return None
-            return max(own, key=lambda item: (item[1]["status"] == "running", item[1]["done"]))[0]
+            return max(reversed(own), key=lambda item: (item[1]["status"] == "running", item[1]["done"]))[0]
 
     def claim_send(self, key):
         """The finished preview's lane and its server-side cards and stores, for a test send."""

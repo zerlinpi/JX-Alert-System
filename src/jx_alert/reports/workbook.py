@@ -242,8 +242,8 @@ def daily_name(report_date):
     return f"广告日报_{report_date}"
 
 
-def review_name(window):
-    return f"广告异常复盘_{window[0]}至{window[1]}"
+def review_name(report_date):
+    return f"广告异常复盘_{report_date}"
 
 
 def hourly_name(day, time):

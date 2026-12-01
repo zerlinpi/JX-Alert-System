@@ -33,7 +33,7 @@ def _deliver(ids):
 
 
 def morning_job(*, now=None):
-    """08:30–10:00 Beijing: the daily report and the 7-day review, each independently."""
+    """08:30–10:00 Beijing: the daily report and campaign review, each independently."""
     from jx_alert.reports.lanes import BEIJING, GENERATE_UNTIL, OPENS, queue_morning_lane
     from jx_alert.storage.db import SessionLocal, engine
     from jx_alert.storage.job_lock import JobAlreadyRunning, database_job_lock

@@ -1,4 +1,5 @@
 """Lane tasks: the fixed scope around the owner's text, and checks on DeepSeek's answers."""
+from datetime import datetime, timezone
 import json
 import re
 
@@ -34,7 +35,8 @@ def test_daily_task_fixes_dates_scope_and_contract_around_the_owner_text():
     custom = tasks.task_message("daily", {"prompt": "只看 ACOS"}, now=SEND, monitored={"101"})
     assert custom.endswith("只看 ACOS") and tasks.DEFAULT_PROMPTS["daily"] not in custom
     review = tasks.task_message("review", {"prompt": ""}, now=SEND, monitored={"101"})
-    assert "近 7 日：2026-11-16 ~ 2026-11-22；前 7 日：2026-11-09 ~ 2026-11-15" in review and "JX_STORES" in review
+    assert "统计日：2026-11-22（美西已结束的完整日）；前 7 日对照：2026-11-15 ~ 2026-11-21" in review
+    assert "JX_STORES" in review
     for message in (custom, review):  # fixed contract: also when the owner rewrote the task text
         assert "广告订单/总订单、广告销量/总销量" in message and "不要只写「订单」「销量」「销售额」" in message
 
@@ -90,16 +92,79 @@ def test_the_review_judges_anomalies_by_the_products_own_history_and_value():
     """Owner (Nov 2026): ad anomalies are measured against the product's past data, its value and its type."""
     review = tasks.DEFAULT_PROMPTS["review"]
     # The product behind each candidate campaign and its own baseline, from SparkX (Skill field names).
-    assert "factEntity=productAd" in review and "productAd.asin_" in review and "基准期（前 7 日之前的 30 天）" in review
+    assert "factEntity=productAd" in review and "productAd.asin_" in review and "前 7 日之前的 30 天" in review
     assert all(field in review for field in ("asin.asinPrice_", "asin.asinCategoryInfo_", "asin.asinOpenDate_"))
     # Value: the Skill's T (one order's allowed spend) instead of a fixed $50; history and type adjust the verdict.
     assert "T = 客单价 × 目标 ACOS" in review and "≥ $50" not in review and "样本不足" in review
-    assert "新品期" in review and "高客单" in review and "浪费 = 花费 − 广告订单 × 产品历史 CPA" in review
+    assert "新品期" in review and "高客单" in review and "浪费 = 当日花费 − 当日广告订单 × 产品历史 CPA" in review
     # Campaigns in an AI managed group get group-level advice, never bid numbers (Skill rule).
     assert "campaign.aiGroupId_" in review and "不给出价数字" in review
     columns = [name.strip() for name in re.search(r"表格「(店铺 \| Campaign[^」]+)」", review).group(1).split("|")]
     assert {"主推产品", "客单价", "产品历史"} <= set(columns) and columns[-1] == "运营"
     assert len(columns) <= cards.MAX_COLUMNS
+
+
+def test_review_pins_one_closed_day_and_prior_seven_across_months_and_custom_prompts():
+    # 08:30 on December 1 in Beijing is still the afternoon of November 30 in California.
+    now = datetime(2026, 12, 1, 0, 30, tzinfo=timezone.utc)
+    dates = tasks.report_dates(now)
+    assert [day.isoformat() for day in dates["window"]] == ["2026-11-29", "2026-11-29"]
+    assert [day.isoformat() for day in dates["previous_window"]] == ["2026-11-22", "2026-11-28"]
+    custom = "近 7 日对比前 7 日；按 ACOS 排序"
+    message = tasks.task_message("review", {"prompt": custom}, now=now, monitored={"101"})
+    assert message.endswith(custom)
+    assert "自定义说明如仍写两段七日对比，日期和计算以本固定口径为准" in message
+    assert "七日合计 ÷ 7" in message and "不对日比率求平均" in message
+    assert "未充分归因的零订单" in message
+
+
+def _review_query(first, last, *, entity="campaign"):
+    return {"profileIds": [101], "factEntity": entity, "dateStart": first, "dateEnd": last}
+
+
+def test_review_accepts_combined_queries_only_when_the_eight_days_are_separate_in_the_result():
+    dates = tasks.report_dates(SEND)
+    first, last = (value.isoformat() for value in dates["previous_window"])
+    day = dates["report_date"].isoformat()
+    rows = [{"date": f"202611{i:02}"} for i in range(15, 23)]
+    base = {"tools_used": ["get_ads_perf"], "requests": [_review_query(first, day)]}
+
+    def records(rows, more=False):
+        return json.dumps({"data": {"rows": rows}, "meta": {"hasNextPage": more}})
+
+    assert tasks._review_periods_observed({**base, "evidence": [records(rows)]}, dates)
+    assert not tasks._review_periods_observed({**base, "evidence": [records(rows[:-1])]}, dates)
+    assert not tasks._review_periods_observed({**base, "evidence": [records(rows, more=True)]}, dates)
+    assert not tasks._review_periods_observed({**base, "evidence": [records([{"Spend": 20}])]}, dates)
+    split = {"tools_used": ["get_ads_perf"] * 2,
+             "requests": [_review_query(first, last), _review_query(day, day)]}
+    assert tasks._review_periods_observed({**split, "evidence": [records([{"Spend": 70}]), records([])]}, dates)
+    combined = {"tools_used": ["get_ads_perf"] * 2, "requests": [
+        {**_review_query(first, day), "page": 1}, {**_review_query(first, day), "page": 2}],
+        "evidence": [records(rows[:7], more=True), records(rows[7:])]}
+    assert tasks._review_periods_observed(combined, dates)
+
+
+@pytest.mark.parametrize(("periods", "accepted"), [
+    ([("2026-11-22", "2026-11-22"), ("2026-11-15", "2026-11-21")], True),
+    ([("2026-11-16", "2026-11-22"), ("2026-11-09", "2026-11-15")], False),
+])
+def test_review_run_accepts_only_the_fixed_comparison_periods(monkeypatch, settings, periods, accepted):
+    install(monkeypatch, FakeSparkX(rows={"campaign": ROWS}), agent)
+    client = ScriptedDeepSeek([reply(calls=[("get_ads_perf", _review_query(first, last)) for first, last in periods]),
+                               reply("一项异常\nJX_STORES: 101")])
+
+    def review():
+        return tasks.run_lane(settings, "review", lane_settings.DEFAULTS["review"], now=SEND,
+                              directory=stores.load(settings), client_factory=lambda s: client)
+
+    if not accepted:
+        with pytest.raises(ValueError, match="no verified campaign observations"):
+            review()
+        return
+    result = review()
+    assert result["report_date"] == "2026-11-22" and result["window"] == ["2026-11-22", "2026-11-22"]
+    assert result["previous_window"] == ["2026-11-15", "2026-11-21"]
 
 
 def test_sparkx_data_and_skills_rank_above_the_jx_task_text():

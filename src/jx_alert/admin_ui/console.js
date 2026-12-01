@@ -664,7 +664,8 @@
 
     function previewInfo(info) {
       const usage = info.usage || {};
-      return [info.report_date ? "数据日 " + info.report_date : "", info.window ? "近 7 日 " + info.window.join(" ~ ") : "",
+      return [info.report_date ? "数据日 " + info.report_date : "",
+              info.previous_window ? "前 7 日基准 " + info.previous_window.join(" ~ ") : "",
         info.day ? "美西 " + info.day : "", info.profiles !== undefined ? `店铺 ${info.profiles} 家` : "",
         info.sparkx_calls !== undefined && info.sparkx_calls !== null ? `SparkX 查询 ${info.sparkx_calls} 次` : "",
         info.findings !== undefined ? `提醒 ${info.findings} 个` : "", info.seconds !== undefined ? `用时 ${info.seconds} 秒` : "",

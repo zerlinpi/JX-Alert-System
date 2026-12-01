@@ -22,7 +22,7 @@ from jx_alert.sparkx.client import SparkXError, run
 _LOG = logging.getLogger(__name__)
 CATEGORIES = {"high_spend_no_conversion": "高花费无转化", "high_spend_low_conversion": "高花费低转化",
               "low_spend_no_conversion": "低花费无转化", "low_spend_high_conversion": "低花费高转化"}
-# Output budgets include the model's reasoning in thinking mode; a 7-day review of many stores needs room.
+# Output budgets include the model's reasoning in thinking mode.
 LIMITS = {"daily": {"calls": 40, "rounds": 30, "tokens": 64000, "timeout": 1500},
           "review": {"calls": 50, "rounds": 36, "tokens": 96000, "timeout": 2400},
           "hourly": {"calls": 24, "rounds": 20, "tokens": 48000, "timeout": 900}}
@@ -42,25 +42,25 @@ DEFAULT_PROMPTS = {
 3. **有花费店铺明细**：表格「店铺 | 广告花费 | ACOS | TACOS | CPC | ROAS | CVR | 广告销售额 | 总销售额 | 广告订单 | 总订单 | 广告销量 | 总销量 | 花费日环比 | 运营」，按广告花费从高到低，只列当日有广告花费的店铺；表格下方不写说明或店铺名单。
 4. **须知**：2–4 条编号短评，每条一两句话、不超过 60 字，先下结论再给关键数字：花费是否集中、ACOS 明显偏高的店铺、有广告花费但没有广告订单的店铺、整体效率的变化。没有发现的问题不写（不写「无」）；不写数据缺失、未更新、暂定值或币种之类的说明。
 订单和销量写整数，百分比保留一位小数，CPC 写两位小数的金额，ROAS 保留两位小数。""",
-    "review": """判定方法：先按 campaign 找出候选，再结合主推产品以往的数据和产品的价值、类型，判断是否真的异常、有多严重。
-- 主推产品：只对候选 campaign 查（不扫全店）。用 factEntity=productAd、select campaign.campaignId_ 和 productAd.asin_，取每个候选 campaign 花费最多的 ASIN；再查这些 ASIN 在基准期（前 7 日之前的 30 天）的广告花费、广告销售额、广告订单、点击，以及售价 asin.asinPrice_、类目 asin.asinCategoryInfo_、SP 上线日 asin.asinOpenDate_。
-- 产品价值：客单价 = 基准期广告销售额 ÷ 广告订单（基准期没有广告订单时用售价）。单笔允许花费 T = 客单价 × 目标 ACOS；没有给定目标 ACOS 时用该店近 30 天的 ACOS（Skill 规则）。
-- 产品历史：基准期 CVR = 广告订单 ÷ 点击，ACOS = 广告花费 ÷ 广告销售额，CPA = 广告花费 ÷ 广告订单。基准期广告订单少于 3 单为样本不足：只按 T 判断，标注「样本不足」。
+    "review": """判定方法：先按 campaign 对比统计日与该活动前 7 日的水平，再结合主推产品的价值和类型判断严重程度。
+- 主推产品：只对候选 campaign 查（不扫全店）。用 factEntity=productAd、select campaign.campaignId_ 和 productAd.asin_，取每个候选 campaign 在统计日花费最多的 ASIN；再查这些 ASIN 在前 7 日之前的 30 天的广告花费、广告销售额、广告订单、点击，以及售价 asin.asinPrice_、类目 asin.asinCategoryInfo_、SP 上线日 asin.asinOpenDate_。
+- 产品价值：客单价 = 产品历史期广告销售额 ÷ 广告订单（没有广告订单时用售价）。单笔允许花费 T = 客单价 × 目标 ACOS；没有给定目标 ACOS 时用该店近 30 天的 ACOS（Skill 规则）。
+- 产品历史：30 天产品历史用于判断产品价值、预期转化和建议出价。CVR = 广告订单 ÷ 点击，ACOS = 广告花费 ÷ 广告销售额，CPA = 广告花费 ÷ 广告订单。广告订单少于 3 单时，仅用 T 作产品层面的判断，标注「样本不足」。
 - 产品类型：SP 上线不足 90 天的新品、客单价 ≥ $150 的高客单产品转化慢、单量少，照常按 T 判断，但标注「新品期」「高客单」并把严重程度降一级；季节性明显的类目注明。
 判定口径：
-- 全店零曝光：两周内没有任何曝光，但仍有开启的 campaign（用 get_entity_metadata 统计开启数量），放在「最严重」。
-- ① 高花费零出单：近 7 日广告订单 = 0，花费 ≥ T（已花掉一单允许的成本），且点击 ≥ 2 ÷ 基准期 CVR（按产品历史转化本应出 2 单以上；样本不足时不看这一条）；建议 CPC = 当前 CPC × 70%。
-- ② ACOS 明显恶化（高花费低转化）：近 7 日花费 ≥ T，ACOS ≥ 产品基准期 ACOS 的 1.5 倍且至少高 15 个百分点（样本不足时与前 7 日比）；建议 CPC = 当前 CPC × 基准期 ACOS ÷ 近 7 日 ACOS，一次最多下调 50%（避免流量断崖）。
-- ③ 加预算后销售反而下滑：近 7 日花费 ≥ T 且比前 7 日增加 ≥ 30%，广告销售额下降 ≥ 20%（或归零）。
-- ④ 异常停摆：开启状态，前 7 日花费 ≥ T，近 7 日没有曝光。
-- ⑤ 低花费高转化（机会，不计入异常）：近 7 日花费 < 3T、广告订单 ≥ 3，ACOS ≤ 产品基准期 ACOS 的 70% 且不高于店铺 ACOS。
+- 全店零曝光：当日曝光明确为 0，前 7 日有曝光，仍有开启的 campaign（用 get_entity_metadata 统计开启数量），放在「最严重」。
+- ① 高花费零出单：当日广告订单明确为 0，花费 ≥ T，且达到前 7 日日均花费。产品历史样本充足时还要求当日点击 ≥ 2 ÷ 产品历史 CVR；样本不足时仅保留花费门槛。建议 CPC = 当日 CPC × 70%。
+- ② ACOS 明显恶化（高花费低转化）：当日花费 ≥ T，当日 ACOS ≥ 同一活动前 7 日 ACOS 的 1.5 倍且至少高 15 个百分点；建议 CPC = 当日 CPC × 前 7 日 ACOS ÷ 当日 ACOS，一次最多下调 50%。
+- ③ 花费增加、广告销售额下滑：当日花费 ≥ T 且较前 7 日日均花费增加 ≥ 30%，当日广告销售额较前 7 日日均广告销售额下降 ≥ 20%（或确认为 0）。
+- ④ 异常停摆：开启状态，前 7 日日均花费 ≥ T，当日曝光明确为 0。
+- ⑤ 低花费高转化（机会，不计入异常）：当日花费 < 3T、广告订单 ≥ 3，当日 ACOS ≤ 同一活动前 7 日 ACOS 的 70% 且不高于店铺前 7 日 ACOS。
 - 托管组里的 campaign（campaign.aiGroupId_ 不为 0）由 AI 调价：只给托管组层面的建议（目标 ACOS、组预算），不给出价数字。
-- 同类问题按浪费的金额排序：浪费 = 花费 − 广告订单 × 产品历史 CPA（没有历史时用 T）。
+- 同类问题按当日估算的浪费金额排序：浪费 = 当日花费 − 当日广告订单 × 产品历史 CPA（没有历史时用 T）。
 结构：
-开头一句加粗：「K 个店铺检出 X 个异常 campaign，合计浪费约 $Y。」，紧接一句写近 7 日广告花费、广告销售额、ACOS 和它们较前 7 日的变化。开头不写店铺总数、有投放数据的店铺数、币种、暂定值和判定阈值的取法。
+开头一句加粗：「K 个店铺检出 X 个异常 campaign，合计浪费约 $Y。」，紧接一句写当日广告花费、广告销售额与前 7 日日均值的变化，以及当日 ACOS 与前 7 日 ACOS 的百分点差。开头不写店铺总数、有投放数据的店铺数、币种、暂定值和判定阈值的取法。
 **一、最严重**：最需要马上处理的问题，一两句话说明为什么严重（带浪费金额和产品客单价）。
-**二、异常店铺总览**：表格「店铺 | 近7日花费 | ACOS 近7日 | 前7日 | 异常数 | 主要问题 | 运营」。
-**三、按问题类型看具体 campaign**：每类一张表，表前只写类型名称（例如「① 高花费零出单」），不重复判定条件；表格「店铺 | Campaign | 主推产品 | 客单价 | 近7日花费 | 点击 | 广告订单 | ACOS | 产品历史 | 建议 | 运营」：主推产品写 ASIN（可带简短品名），产品历史写基准期 CVR 和 ACOS（例如「CVR 6.2% / ACOS 28%」，样本不足写「样本不足」），建议写建议 CPC（例如 2.45 → 1.80；托管组写组层面建议）；⑤ 机会单独列出。没有检出的类型整段不写（不写「本期无检出」），也不写排查过程（例如「已确认处于暂停状态」）。
+**二、异常店铺总览**：表格「店铺 | 当日花费 | 前7日日均花费 | 当日ACOS | 前7日ACOS | 异常数 | 主要问题 | 运营」。
+**三、按问题类型看具体 campaign**：每类一张表，表前只写类型名称（例如「① 高花费零出单」），不重复判定条件；表格「店铺 | Campaign | 主推产品 | 客单价 | 当日花费 | 前7日日均花费 | 当日点击 | 当日广告订单 | 当日ACOS | 前7日ACOS | 产品历史 | 建议 | 运营」：主推产品写 ASIN（可带简短品名），产品历史写 30 天 CVR 和 ACOS（例如「CVR 6.2% / ACOS 28%」，样本不足写「样本不足」），建议写建议 CPC（例如 2.45 → 1.80；托管组写组层面建议）；⑤ 机会单独列出。没有检出的类型整段不写（不写「本期无检出」），也不写排查过程（例如「已确认处于暂停状态」）。
 **四、建议动作**：3–5 条，每条针对上面已列出的一个异常店铺、不超过 60 字，先说动作再说理由，带具体的出价或预算建议（托管组除外）；没有列出的店铺不写。
 口吻直接，像资深投手在群里复盘。""",
     "hourly": "",
@@ -68,11 +68,11 @@ DEFAULT_PROMPTS = {
 
 
 def report_dates(now):
-    """Latest completed marketplace day, the day before it and two 7-day windows (America/Los_Angeles)."""
+    """The latest completed Pacific report day and its seven preceding dates."""
     latest = now.astimezone(agent.MARKETPLACE).date() - timedelta(days=1)
     return {"report_date": latest, "previous_date": latest - timedelta(days=1),
-            "window": (latest - timedelta(days=6), latest),
-            "previous_window": (latest - timedelta(days=13), latest - timedelta(days=7))}
+            "window": (latest, latest),
+            "previous_window": (latest - timedelta(days=7), latest - timedelta(days=1))}
 
 
 def marketplace_now(now):
@@ -112,6 +112,18 @@ def _stores_line(lane):
 # The owner's task text is JX's own instruction: it ranks below SparkX's data and official Skills.
 TASK_LABEL = "JX 任务要求（第二优先级：在不违背 SparkX 返回数据和官方 Skill 要求的前提下照做）："
 
+_REVIEW_PERIOD_RULES = (
+    "固定比较口径（也适用于自定义任务）：当日只取上面的统计日。前 7 日不含统计日，比较同一店铺或活动的可比数据。"
+    "自定义说明如仍写两段七日对比，日期和计算以本固定口径为准。"
+    "查询 campaign 时分开取当日和前 7 日，或在同一查询中返回日期字段，按日期逐行分开计算。"
+    "前 7 日花费、点击、曝光、广告订单、广告销量和广告销售额的日均值 = 对应七日合计 ÷ 7。"
+    "当日和前 7 日 ACOS、CVR、CPC、ROAS 分别用各期间合计分子 ÷ 合计分母重算，不对日比率求平均；"
+    "ACOS、CVR 的差异用百分点。"
+    "前 7 日数据缺失、分页不完整或分母为零时，对应对照写「—」，没有证据的比较和异常不输出。"
+    "不要凭未充分归因的零订单或零广告销售额判定浪费或效率恶化。"
+    "更早的 30 天产品历史只用于校准 T、产品历史转化能力和建议，不替代同一对象前 7 日的对照。"
+)
+
 
 def task_message(lane, config, *, now, monitored, alerted=()):
     """The user message of one scheduled run: fixed scope and contract + the owner's task text."""
@@ -122,11 +134,11 @@ def task_message(lane, config, *, now, monitored, alerted=()):
                 + _scope(monitored) + "\n" + _OUTPUT + "\n" + _stores_line(lane) + "\n\n" + TASK_LABEL + "\n"
                 + prompt_text(lane, config))
     if lane == "review":
-        w0, w1 = dates["window"]
         p0, p1 = dates["previous_window"]
         return ("【定时任务 · 08:30 广告异常复盘】\n"
-                f"近 7 日：{w0} ~ {w1}；前 7 日：{p0} ~ {p1}（美西日期）。\n"
-                + _scope(monitored) + "\n" + _OUTPUT + "\n" + _stores_line(lane) + "\n\n" + TASK_LABEL + "\n"
+                f"统计日：{dates['report_date']}（美西已结束的完整日）；前 7 日对照：{p0} ~ {p1}（美西日期）。\n"
+                + _REVIEW_PERIOD_RULES + "\n" + _scope(monitored) + "\n" + _OUTPUT + "\n" + _stores_line(lane)
+                + "\n\n" + TASK_LABEL + "\n"
                 + prompt_text(lane, config))
     local = marketplace_now(now)
     rules = (f"- high_spend_no_conversion 高花费无转化：花费 ≥ ${config['high_spend']:g} 且广告订单 = 0\n"
@@ -277,6 +289,43 @@ def settle_daily(text, summary, *, monitored, roster, dates):
                           previous=dates["previous_date"])
 
 
+def _review_periods_observed(summary, dates):
+    """Verify that SparkX returned campaign observations for the fixed periods."""
+    day = dates["report_date"]
+    first, last = dates["previous_window"]
+    required = {day - timedelta(days=offset) for offset in range(8)}
+    observed = set()
+    pages = {}
+    calls = zip(summary.get("tools_used") or (), summary.get("requests") or (), summary.get("evidence") or ())
+    for tool, arguments, text in calls:
+        if tool != coverage.TOOL or not isinstance(arguments, dict) or arguments.get("factEntity") != "campaign":
+            continue
+        start, end = coverage._day(arguments.get("dateStart")), coverage._day(arguments.get("dateEnd"))
+        if start is None or end is None or not first <= start <= end <= day:
+            continue
+        rows, complete = coverage._result(text)
+        if rows is None:
+            continue
+        by_day = {coverage._day(row["date"]) for row in rows if row.get("date") is not None}
+        if any(on is None or not start <= on <= end for on in by_day):
+            continue
+        scope = json.dumps({key: value for key, value in arguments.items()
+                            if key not in {"page", "pageSize", "userContext"}}, sort_keys=True)
+        scope_days = pages.setdefault(scope, set())
+        scope_days.update(by_day)
+        if not complete:
+            continue
+        if start == end:
+            observed.add(start)
+        elif (start, end) == (first, last) and not scope_days:
+            observed.update(required - {day})
+        else:
+            observed.update(scope_days)
+        if required <= observed:
+            return True
+    return False
+
+
 def run_lane(settings, lane, config, *, now, directory, alerted=frozenset(), on_roster=None, token=None,
              client_factory=None):
     """One scheduled (or preview) run: DeepSeek queries SparkX and writes the lane's content.
@@ -331,6 +380,8 @@ def run_lane(settings, lane, config, *, now, directory, alerted=frozenset(), on_
         return result
     text, stores = split_stores(summary["content"], monitored)
     dates = report_dates(now)
+    if lane == "review" and not _review_periods_observed(summary, dates):
+        raise ValueError("review has no verified campaign observations for the report day and its preceding seven days")
     stopped = []
     if lane == "daily" and text:
         text, stopped = settle_daily(text, summary, monitored=monitored, roster=context["roster"], dates=dates)
@@ -342,6 +393,8 @@ def run_lane(settings, lane, config, *, now, directory, alerted=frozenset(), on_
     stores = list(dict.fromkeys([*(stores or []), *stopped]))
     result.update(content=text, stores=stores, report_date=dates["report_date"].isoformat(),
                   window=[value.isoformat() for value in dates["window"]])
+    if lane == "review":
+        result["previous_window"] = [value.isoformat() for value in dates["previous_window"]]
     return result
 
 

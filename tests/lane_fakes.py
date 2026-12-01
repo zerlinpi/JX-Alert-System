@@ -43,13 +43,13 @@ DAILY_TEXT = """**全公司核心指标**
 3. Campx ACOS 22.1%、ROAS 4.52，可加预算放量。"""
 
 REVIEW_TEXT = """**2 个店铺检出 3 个异常 campaign，合计浪费约 $520。**
-近 7 日广告花费 $2,500（+12%）、广告销售额 $5,600（-8%）、ACOS 44.6%（+8.1pp）。
+当日广告花费 $2,500（较前 7 日日均 +12%）、广告销售额 $5,600（−8%）、ACOS 44.6%（+8.1pp）。
 
 **一、最严重**
 香港川页的 SP-Auto 花了 $310 一单没出。
 
 **二、异常店铺总览**
-| 店铺 | 运营 | 近7日花费 | ACOS 近7日 | 前7日 | 异常数 | 主要问题 |
+| 店铺 | 运营 | 当日花费 | 当日 ACOS | 基准 ACOS | 异常数 | 主要问题 |
 |---|---|---|---|---|---|---|
 | 香港川页 | 未映射运营 | $1,900 | 48% | 30% | 2 | 高花费零出单 |
 | Campx | 未映射运营 | $600 | 41% | 25% | 1 | ACOS 恶化 |
@@ -77,7 +77,8 @@ def lane_result(lane, *, content=None, stores=None, findings=None, roster=None):
                 "note": "", "day": "2026-11-23", "time": "22:05"}
     return {**base, "content": content or (DAILY_TEXT if lane == "daily" else REVIEW_TEXT),
             "stores": (["101", "102"] if lane == "review" else []) if stores is None else stores,
-            "report_date": "2026-11-22", "window": ["2026-11-16", "2026-11-22"]}
+            "report_date": "2026-11-22", "window": ["2026-11-22", "2026-11-22"],
+            "previous_window": ["2026-11-15", "2026-11-21"]}
 
 
 def runner_for(results=None, calls=None, error=None):

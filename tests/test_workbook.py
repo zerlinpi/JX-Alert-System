@@ -66,19 +66,20 @@ def test_report_tables_become_sheets_named_by_their_headings():
 
 
 def test_a_report_workbook_is_dated_valid_and_reproducible():
-    data = workbook.report_book("广告异常复盘 · 11-16~11-22 对比前 7 日", REVIEW_TEXT, period_label="近 7 日（美西）",
-                                period="2026-11-16 ~ 2026-11-22", details=[("对比前 7 日", "2026-11-09 ~ 2026-11-15")],
+    data = workbook.report_book("广告异常复盘 · 2026-11-22 对比前 7 日日均", REVIEW_TEXT, period_label="统计日（美西）",
+                                period="2026-11-22", details=[("前 7 日基准日期（美西）", "2026-11-15 ~ 2026-11-21")],
                                 created=CREATED)
-    assert data == workbook.report_book("广告异常复盘 · 11-16~11-22 对比前 7 日", REVIEW_TEXT, period_label="近 7 日（美西）",
-                                        period="2026-11-16 ~ 2026-11-22",
-                                        details=[("对比前 7 日", "2026-11-09 ~ 2026-11-15")], created=CREATED)
+    assert data == workbook.report_book("广告异常复盘 · 2026-11-22 对比前 7 日日均", REVIEW_TEXT,
+                                        period_label="统计日（美西）", period="2026-11-22",
+                                        details=[("前 7 日基准日期（美西）", "2026-11-15 ~ 2026-11-21")], created=CREATED)
     files = parts(data)
     assert {"[Content_Types].xml", "_rels/.rels", "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/styles.xml",
             "xl/sharedStrings.xml", "xl/worksheets/sheet1.xml", "xl/worksheets/sheet2.xml", "docProps/core.xml"} <= set(files)
     assert re.findall(r'<sheet name="([^"]+)"', files["xl/workbook.xml"]) == ["完整内容", "二、异常店铺总览"]
     assert "_xlnm._FilterDatabase" in files["xl/workbook.xml"] and "'二、异常店铺总览'!$A$1:$H$3" in files["xl/workbook.xml"]
     text = strings(files)
-    assert text[0] == "广告异常复盘 · 11-16~11-22 对比前 7 日" and "近 7 日（美西）：2026-11-16 ~ 2026-11-22" in text
+    assert text[0] == "广告异常复盘 · 2026-11-22 对比前 7 日日均" and "统计日（美西）：2026-11-22" in text
+    assert "前 7 日基准日期（美西）：2026-11-15 ~ 2026-11-21" in text
     assert "生成时间（北京）：2026-11-25 08:31" in text and not any("表格见工作表" in item for item in text)
     sheet = files["xl/worksheets/sheet2.xml"]
     assert 'state="frozen"' in sheet and '<autoFilter ref="A1:H3"/>' in sheet and "<v>1900.0</v>" in sheet

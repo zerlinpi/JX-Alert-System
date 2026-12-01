@@ -2,7 +2,7 @@
 
 daily   08:30 Beijing: DeepSeek queries SparkX and writes the daily report → report group (@ the
         operators of the stores it flags) + 总负责人
-review  08:30 Beijing: DeepSeek's 7-day campaign anomaly review → report group (@ the affected stores'
+review  08:30 Beijing: reviewed day vs prior seven-day baseline → report group (@ the affected stores'
         operators once mapped) + 广告负责人; optional private copies per operator
 hourly  every hour inside the owner's window: wasteful/opportunity campaigns today, found by
         DeepSeek and checked against the SparkX rows → report group (@ operators) + 广告负责人;
@@ -260,11 +260,10 @@ def report_book(lane, result, text, now, *, title, responsible=None):
             title, text, period_label="统计日（美西）", period=result["report_date"],
             details=[("对比日", (day - timedelta(days=1)).isoformat()), *_responsible_line(responsible)],
             created=now)
-    start, end = (date.fromisoformat(value) for value in result["window"])
-    before = f"{(start - timedelta(days=7)).isoformat()} ~ {(end - timedelta(days=7)).isoformat()}"
-    return workbook.review_name(result["window"]), workbook.report_book(
-        title, text, period_label="近 7 日（美西）", period=f"{start.isoformat()} ~ {end.isoformat()}",
-        details=[("对比前 7 日", before), *_responsible_line(responsible)], created=now)
+    before = " ~ ".join(result["previous_window"])
+    return workbook.review_name(result["report_date"]), workbook.report_book(
+        title, text, period_label="统计日（美西）", period=result["report_date"],
+        details=[("前 7 日基准日期（美西）", before), *_responsible_line(responsible)], created=now)
 
 
 def alerts_book(result, findings, names, operators, now, *, scoped=False, responsible=None):
@@ -328,8 +327,7 @@ def _summary(result):
 def _title(lane, result):
     if lane == "daily":
         return f"广告日报 · {result['report_date']}"
-    start, end = result["window"]
-    return f"广告异常复盘 · {start[5:]}~{end[5:]} 对比前 7 日"
+    return f"广告异常复盘 · {result['report_date']} 对比前 7 日日均"
 
 
 # ---------------------------------------------------------------- 08:30 lanes
@@ -440,8 +438,10 @@ def queue_morning_lane(db, settings, lane, *, now, runner=None, scoper=None):
             ids += _queue_message(db, lane, day, delivery, cards.report_cards(own_title, text, color=color), own, now,
                                   {**extra, "jx_profiles": delivery["profiles"]})
     db.flush()
+    comparison = {"previous_window": result["previous_window"]} if lane == "review" else {}
     _receipt(db, lane, "SUCCEEDED", now, day=day, outbox_ids=ids, cards=len(values), stores=result["stores"],
              report_date=result["report_date"], window=result["window"], operator_copies=scoped, files=files,
+             **comparison,
              store_count=len(result["profiles"]), **_summary(result))
     return {"status": "QUEUED", "outbox_ids": ids}
 
@@ -592,7 +592,8 @@ def preview(settings, lane, *, now, db, runner=None, config=None):
     title = _title(lane, result)
     values = cards.report_cards(title, result["content"], color=color)
     responsible = recipients.responsible(directory, set(result["stores"]), names)
-    return values, {**info, "report_date": result["report_date"], "window": result["window"],
+    comparison = {"previous_window": result["previous_window"]} if lane == "review" else {}
+    return values, {**info, "report_date": result["report_date"], "window": result["window"], **comparison,
                     "stores": len(result["stores"]),
                     "audience": _audience(settings, directory, set(result["stores"]), names),
                     "workbook": report_book(lane, result, result["content"], now, title=title,

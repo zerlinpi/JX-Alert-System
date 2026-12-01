@@ -119,6 +119,10 @@ def test_review_still_notifies_when_no_operator_is_mapped(settings, session_fact
         text = json.dumps(rows(db)[0].payload["card"], ensure_ascii=False)
         assert "未映射运营" in text and "JX_STORES" not in text
         assert rows(db)[0].payload["card"]["header"]["template"] == "orange"
+        assert rows(db)[0].payload["card"]["header"]["title"]["content"] == "广告异常复盘 · 2026-11-22 对比前 7 日日均"
+        receipt = db.scalar(select(SyncJob).where(SyncJob.job_type == "jx_review"))
+        assert receipt.metadata_json["window"] == ["2026-11-22", "2026-11-22"]
+        assert receipt.metadata_json["previous_window"] == ["2026-11-15", "2026-11-21"]
 
 
 def test_review_group_message_mentions_the_operators_of_affected_stores(settings, session_factory):
@@ -240,9 +244,23 @@ def test_optional_private_operator_copies_hold_only_their_stores(settings, sessi
         assert "只含 香港川页 的复盘" in json.dumps(queued[2].payload["card"], ensure_ascii=False)
         assert queued[2].payload["delivery"]["profiles"] == ["101"]
         # The operator's Excel holds their own copy (its own file), the others share the full one.
-        assert files(db) == [("jx_review_group", GROUP_CHAT, "广告异常复盘_2026-11-16至2026-11-22.xlsx"),
-                             ("jx_review_lead", AD_LEAD, "广告异常复盘_2026-11-16至2026-11-22.xlsx"),
-                             ("jx_review_operator", "ou_op1", "广告异常复盘_2026-11-16至2026-11-22_皮泽霖.xlsx")]
+        assert files(db) == [("jx_review_group", GROUP_CHAT, "广告异常复盘_2026-11-22.xlsx"),
+                             ("jx_review_lead", AD_LEAD, "广告异常复盘_2026-11-22.xlsx"),
+                             ("jx_review_operator", "ou_op1", "广告异常复盘_2026-11-22_皮泽霖.xlsx")]
+
+
+def test_review_preview_and_excel_show_one_marketplace_day_and_its_baseline(settings, session_factory):
+    with session_factory() as db:
+        values, info = lanes.preview(settings, "review", now=SEND, db=db, runner=runner_for())
+        assert rows(db) == []
+    assert info["report_date"] == "2026-11-22" and info["previous_window"] == ["2026-11-15", "2026-11-21"]
+    assert values[0]["header"]["title"]["content"] == "广告异常复盘 · 2026-11-22 对比前 7 日日均"
+    filename, data = info["workbook"]
+    assert filename == "广告异常复盘_2026-11-22"
+    with zipfile.ZipFile(io.BytesIO(data)) as book:
+        strings = book.read("xl/sharedStrings.xml").decode("utf-8")
+    assert "统计日（美西）：2026-11-22" in strings
+    assert "前 7 日基准日期（美西）：2026-11-15 ~ 2026-11-21" in strings
 
 
 def test_a_lead_who_also_operates_a_store_gets_one_private_message(settings, session_factory):
