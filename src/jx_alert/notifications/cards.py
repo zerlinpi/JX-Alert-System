@@ -15,6 +15,7 @@ _MD = str.maketrans({"<": "＜", ">": "＞", "[": "［", "]": "］", "(": "（",
                      "`": "｀", "~": "～", "#": "＃", "|": "｜", "&": "＆", "_": "＿", "\\": "＼"})
 MAX_WIRE_BYTES = 20 * 1024
 MAX_TABLES = 5
+MAX_COMPONENTS = 200
 
 
 def plain(value, maximum=500):
@@ -55,17 +56,18 @@ def simple_card(title, text, color="blue"):
 
 
 def card_fits(value, reserve=0):
-    """Bound both the five-table platform limit and JSON-in-JSON wire size.
+    """Bound Feishu's component counts and JSON-in-JSON wire size.
 
     ``reserve`` keeps room for the @-mention line added at send time.
     https://open.feishu.cn/document/feishu-cards/feishu-card-cardkit/components/table
     """
-    pending, tables = [value], 0
+    pending, tables, components = [value], 0, 0
     while pending:
         item = pending.pop()
         if isinstance(item, dict):
+            components += "tag" in item
             tables += item.get("tag") == "table"
-            if tables > MAX_TABLES:
+            if tables > MAX_TABLES or components > MAX_COMPONENTS:
                 return False
             pending.extend(item.values())
         elif isinstance(item, list):

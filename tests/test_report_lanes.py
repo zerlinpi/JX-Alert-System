@@ -131,20 +131,20 @@ def test_review_group_message_mentions_only_operators_with_a_private_copy_and_sh
     with session_factory() as db:
         lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner_for())
         db.commit()
-        first, second, _, _, group = rows(db)
-        assert routes(db) == [("jx_review_lead", AD_LEAD, []), ("jx_review_lead", AD_LEAD, []),
+        lead, _, _, group = rows(db)
+        assert routes(db) == [("jx_review_lead", AD_LEAD, []),
                               ("jx_review_operator", "ou_op1", []), ("jx_review_operator", "ou_op2", []),
                               ("jx_review_group", GROUP_CHAT, ["ou_op1", "ou_op2"])]
         assert group.payload["delivery"]["mentions"] == {"ou_op1": ["101"], "ou_op2": ["102"]}
-        assert first_line(first) == "**皮泽霖**" and first_line(second) == "**高爽**"
         assert all(row.payload["delivery"]["open_ids"] == [] for row in rows(db, excel=True))
         assert not any(row.chat_id == GROUP_CHAT for row in rows(db, excel=True))
-        grid = first.payload["card"]["body"]["elements"][1]
-        assert [column["display_name"] for column in grid["columns"]] == ["店铺", "广告活动", "异常", "关键数据"]
-        assert grid["rows"][0]["c0"] == "香港川页" and grid["rows"][0]["c1"] == "SP-Auto"
-        assert "复盘说明" not in plain_text(first.payload["card"])
-        second_text = plain_text(second.payload["card"])
-        assert second_text.index("SP-Exact") < second_text.index("复盘说明")
+        grid = next(element for element in lead.payload["card"]["body"]["elements"] if element["tag"] == "table")
+        assert [column["display_name"] for column in grid["columns"]] == ["运营", "店铺", "广告活动", "异常", "关键数据"]
+        assert grid["page_size"] == 1
+        assert [(row["c0"], row["c1"], row["c2"]) for row in grid["rows"]] == [
+            ("皮泽霖", "香港川页", "SP-Auto"), ("高爽", "Campx", "SP-Exact")]
+        text = plain_text(lead.payload["card"])
+        assert text.index("SP-Exact") < text.index("复盘说明")
         assert plain_text(group.payload["card"]) == "广告异常复盘\n请关注本次复盘。"
         assert lanes.delivery_blocked(settings, group.idempotency_key, group.payload, SEND) is None
     assert lanes.mention_plan(settings, group.payload) == (["ou_op1", "ou_op2"], {})
@@ -178,14 +178,15 @@ def excel_strings(settings, row):
 
 
 def test_a_leads_private_copy_names_the_operators_of_the_flagged_stores(settings, session_factory):
-    """Review lead copies carry the same separate operator pages, including unmapped stores."""
+    """The lead's paginated Feishu card retains mapped and unmapped stores."""
     map_operators(settings, {"102": ("ou_op2", "高爽")})
     with session_factory() as db:
         lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner_for())
         db.commit()
-        lead_mapped, lead_unmapped = [row for row in rows(db) if row.chat_id == AD_LEAD]
-        assert first_line(lead_mapped) == "**高爽**" and first_line(lead_unmapped) == "**未映射运营**"
-        assert lanes.send_mentions(settings, lead_mapped.payload) == []
+        (lead,) = [row for row in rows(db) if row.chat_id == AD_LEAD]
+        text = plain_text(lead.payload["card"])
+        assert text.index("高爽") < text.index("SP-Exact") < text.index("未映射运营")
+        assert lanes.send_mentions(settings, lead.payload) == []
         exported = excel_strings(settings, rows(db, excel=True)[0])
         assert exported.index("高爽") < exported.index("SP-Exact") < exported.index("未映射运营")
         assert exported.index("未映射运营") < exported.index("SP-Auto") < exported.index("复盘说明")
@@ -275,12 +276,13 @@ def test_a_review_test_send_shares_full_pages_and_excel_only_with_the_lead(setti
         result = lanes.queue_test(db, settings, "review", values, now=SEND, preview_id="review-pages",
                                   stores=info["audience"]["stores"], to_group=True, to_lead=True, mention=True,
                                   book=info["workbook"])
-        assert result["cards"] == 3 and result["mentions"] == 2 and result["files"] == 1
-        notice, *private = rows(db)
+        assert result["cards"] == 2 and result["mentions"] == 2 and result["files"] == 1
+        notice, private = rows(db)
         assert plain_text(notice.payload["card"]) == "广告异常复盘\n请关注本次复盘。"
         assert lanes.delivery_blocked(settings, notice.idempotency_key, notice.payload, SEND) is None
         assert lanes.mention_plan(settings, notice.payload) == (["ou_op1", "ou_op2"], {})
-        assert [row.payload["card"] for row in private] == values
+        grid = next(element for element in private.payload["card"]["body"]["elements"] if element["tag"] == "table")
+        assert grid["page_size"] == 1 and [row["c0"] for row in grid["rows"]] == ["皮泽霖", "高爽"]
         assert files(db) == [("jx_review_lead", AD_LEAD, "广告异常复盘_2026-11-22.xlsx")]
 
 
@@ -290,8 +292,7 @@ def test_a_lead_who_also_operates_a_store_gets_one_private_message(settings, ses
     with session_factory() as db:
         lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner_for())
         db.commit()
-        assert routes(db) == [("jx_review_lead", AD_LEAD, []), ("jx_review_lead", AD_LEAD, []),
-                              ("jx_review_group", GROUP_CHAT, [])]
+        assert routes(db) == [("jx_review_lead", AD_LEAD, []), ("jx_review_group", GROUP_CHAT, [])]
         assert len([copy for copy in files(db) if copy[1] == AD_LEAD]) == 1
 
 

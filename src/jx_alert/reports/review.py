@@ -35,6 +35,11 @@ _CATEGORY = re.compile(r"花费|转化|出单|停摆|曝光|异常|效率|上升
                        re.IGNORECASE)
 _PEOPLE = re.compile(r"^(?:对应(?:运营|负责人)|运营(?:人员|负责人)?|未映射运营)\s*[:：]")
 _OPPORTUNITY = re.compile(r"机会|低花费高转化|低花费高订单")
+_LIST_PREFIX = re.compile(r"^\s*(?:[-*+]\s+|[0-9]+(?:[)）．、]|\.(?!\d))\s*)")
+_SUMMARY_HEADINGS = {"复盘说明", "复盘汇总", "复盘摘要", "异常摘要"}
+_ACTION_HEADINGS = {"建议动作", "活动建议", "操作建议", "建议"}
+_SENTENCES = re.compile(r"[^。！？]+[。！？]?")
+_SUMMARY_LIMIT = 140
 _BLANK = {"", "—", "-", "–", "无", "N/A"}
 _ROWS_PER_CARD = 50
 
@@ -151,8 +156,17 @@ def _findings(text, roster, names, profiles):
             notes.append(("store_table", title, detailed_headers, detailed_rows))
     covered = {finding.pid or stores._look(finding.compact[0]) for finding in campaign_rows
                if not _OPPORTUNITY.search(finding.compact[2])}
-    return campaign_rows + [finding for finding, overview in store_rows
-                            if not overview or (finding.pid or stores._look(finding.compact[0])) not in covered], notes
+    findings = campaign_rows + [finding for finding, overview in store_rows
+                                if not overview or (finding.pid or stores._look(finding.compact[0])) not in covered]
+    return findings, notes, aliases, allowed
+
+
+def _by_store(findings):
+    grouped = {}
+    for item in findings:
+        key = item.pid or stores._look(item.compact[0])
+        grouped.setdefault(key, []).append(item)
+    return grouped.values()
 
 
 def _owner_cards(title, label, rows, reserve):
@@ -178,29 +192,97 @@ def _owner_cards(title, label, rows, reserve):
     return [make(chunk, f"（{index}/{len(chunks)}）") for index, chunk in enumerate(chunks, 1)]
 
 
-def _footer(notes, advice):
-    if not notes and not advice:
-        return []
-    elements = [markdown("**复盘说明**")] if notes else []
+def _store_note(line, aliases, allowed):
+    """Bind a labeled note to the authorized store, accommodating colons inside the name."""
+    for stop in reversed(list(re.finditer(r"[:：]|的", line))):
+        pid = _match(line[:stop.start()].strip(), "—", aliases, allowed)
+        if pid and (detail := line[stop.end():].strip()):
+            return pid, detail
+    return None, line
+
+
+def _brief_summary(line):
+    if len(line) <= _SUMMARY_LIMIT:
+        return line, ""
+    boundary = max(line.rfind("，", 0, _SUMMARY_LIMIT), line.rfind("；", 0, _SUMMARY_LIMIT))
+    return (line[:boundary] + "。", line[boundary + 1:].strip()) if boundary > 0 else ("", line)
+
+
+def _note_layout(notes, findings, aliases, allowed):
+    """Select brief prose for the card, retaining unmatched or extended source notes in Excel."""
+    summary, details, appendix, seen = [], defaultdict(list), [], set()
+    alert_stores = {item.pid for item in findings if not _OPPORTUNITY.search(item.compact[2])}
+    structured = {item.pid for item in findings
+                  if item.advice not in _BLANK and not _OPPORTUNITY.search(item.compact[2])}
+    actions = False
     for part in notes:
-        if part[0] == "text":
-            line = md_safe(part[1], 1500)
-            elements.append(markdown(f"**{line}**" if part[2] else line))
-        elif part[0] == "table" and part[3]:
-            if part[1]:
-                elements.append(markdown(f"**{md_safe(part[1], 80)}**"))
-            rows = [[value[:120] for value in row[:6]] for row in part[3]]
-            elements.extend(table(part[2][:6], rows[index:index + 4]) for index in range(0, len(rows), 4))
-    if advice:
-        elements.append(markdown("**活动建议**"))
-        for store, campaign, action in advice:
-            elements.append(markdown(f"- {md_safe(store, 70)} · {md_safe(campaign, 140)}：{md_safe(action, 350)}"))
-    return elements if len(elements) > 1 else []
+        if part[0] != "text":
+            appendix.append(part)
+            continue
+        original, heading = part[1:]
+        line = _LIST_PREFIX.sub("", original)
+        title = _PREFIX.sub("", line).rstrip(":：").strip()
+        if title in _SUMMARY_HEADINGS | _ACTION_HEADINGS:
+            actions = title in _ACTION_HEADINGS
+            continue
+        key = stores._look(line)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        pid, detail = _store_note(line, aliases, allowed)
+        if pid in alert_stores and pid is not None and not _OPPORTUNITY.search(detail):
+            if actions and pid in structured:
+                appendix.append(("text", line, False))
+            else:
+                details[pid].append(detail)
+            continue
+        if actions or _LIST_PREFIX.match(original) or heading and _STRUCTURE.search(line) or pid is not None:
+            appendix.append(("text", line, heading))
+            continue
+        for sentence in _SENTENCES.findall(line):
+            sentence = sentence.strip()
+            short, remaining = _brief_summary(sentence) if len(summary) < 2 else ("", sentence)
+            if short:
+                summary.append(short)
+            if remaining:
+                appendix.append(("text", remaining, False))
+    return summary, details, appendix
 
 
-def _advice(findings):
-    return list(dict.fromkeys((finding.compact[0], finding.compact[1], finding.advice)
-                              for finding in findings if finding.advice != "—"))
+def _store_sections(items, details):
+    for group in _by_store(items):
+        store = group[0].compact[0]
+        reasons = list(dict.fromkeys(details.get(group[0].pid, ())))
+        actions = list(dict.fromkeys((item.compact[1], item.advice) for item in group
+                       if item.advice not in _BLANK and not _OPPORTUNITY.search(item.compact[2])))
+        if reasons or actions:
+            yield store, reasons, actions
+
+
+def _footer(groups, labels, summary=(), details=None, *, private=False):
+    """Grouped bottom matter. Each store gets a separate block and each operator a larger gap."""
+    details = details or {}
+    body = []
+    for owner, items in groups.items():
+        sections = list(_store_sections(items, details))
+        if not sections:
+            continue
+        if not private:
+            heading = markdown(f"**{md_safe(labels[owner], 48)}**")
+            heading["margin"] = "16px 0px 0px 0px"
+            body.append(heading)
+        for store, reasons, actions in sections:
+            notes = [markdown(f"**{md_safe(store, 70)}**")]
+            notes[0]["margin"] = "4px 0px 0px 0px"
+            notes.extend(markdown(md_safe(reason, 350)) for reason in reasons)
+            for campaign, action in actions:
+                label = "" if campaign in _BLANK else f"{md_safe(campaign, 140)}："
+                notes.append(markdown(f"- {label}{md_safe(action, 350)}"))
+            body.extend(notes)
+    if not summary and not body:
+        return []
+    heading = "**活动建议**" if private else "**复盘说明**"
+    return [markdown(heading), *(markdown(md_safe(line, _SUMMARY_LIMIT + 1)) for line in summary), *body]
 
 
 def _append_footer(title, values, footer, *, reserve=0):
@@ -213,7 +295,8 @@ def _append_footer(title, values, footer, *, reserve=0):
         if card_fits(shell(last["header"]["title"]["content"], nodes + footer, "orange"), reserve):
             nodes.extend(footer)
             return []
-    return cards.split_cards(f"{title} · 复盘说明", footer, color="orange", reserve=0, max_cards=len(footer))
+    label = footer[0]["content"].strip("*")
+    return cards.split_cards(f"{title} · {label}", footer[1:], color="orange", reserve=0, max_cards=len(footer))
 
 
 def _markdown_table(headers, rows):
@@ -223,22 +306,32 @@ def _markdown_table(headers, rows):
     return [line(headers), line(["---"] * len(headers)), *(line(row) for row in rows), ""]
 
 
-def _workbook(groups, labels, notes):
+def _workbook(groups, labels, *, summary=(), details=None, appendix=()):
     lines = []
     for owner, findings in groups.items():
         lines += [f"**{labels[owner]}**", ""]
-        by_columns = defaultdict(list)
-        for finding in findings:
-            headers, row = finding.headers, finding.row
-            if len(headers) < cards.MAX_COLUMNS and not set(_ISSUE) & _columns(headers).keys():
-                headers, row = ["复盘问题", *headers], [finding.compact[2], *row]
-            by_columns[tuple(headers)].append(row)
-        for headers, rows in by_columns.items():
-            lines += _markdown_table(headers, rows)
-    if notes:
+        for group in _by_store(findings):
+            by_columns = defaultdict(list)
+            for finding in group:
+                headers, row = finding.headers, finding.row
+                if len(headers) < cards.MAX_COLUMNS and not set(_ISSUE) & _columns(headers).keys():
+                    headers, row = ["复盘问题", *headers], [finding.compact[2], *row]
+                by_columns[tuple(headers)].append(row)
+            for headers, rows in by_columns.items():
+                lines += _markdown_table(headers, rows)
+    if summary or details or appendix:
         lines += ["**复盘说明**", ""]
-    table_titles = {part[1] for part in notes if part[0] != "text"}
-    for part in notes:
+        for line in summary:
+            lines += [line, ""]
+        for owner, findings in groups.items():
+            sections = [(store, reasons) for store, reasons, _ in _store_sections(findings, details or {})
+                        if reasons]
+            if sections:
+                lines += ["", f"**{labels[owner]}**", ""]
+                for store, reasons in sections:
+                    lines += [f"**{store}**", *reasons, ""]
+    table_titles = {part[1] for part in appendix if part[0] != "text"}
+    for part in appendix:
         if part[0] == "text" and part[1].rstrip("：:") not in table_titles:
             lines += [f"**{part[1]}**" if part[2] else part[1], ""]
         elif part[0] != "text" and part[3]:
@@ -255,7 +348,8 @@ def _page_labels(label, pages):
 
 def prepare(text, *, title, roster, names, directory, profiles, flagged):
     """Group proven directory mappings and keep the model's prose below the data."""
-    findings, notes = _findings(text, roster, names, profiles)
+    findings, notes, aliases, allowed = _findings(text, roster, names, profiles)
+    summary, details, appendix = _note_layout(notes, findings, aliases, allowed)
     groups, owner_names = {}, {None: stores.UNMAPPED}
     for finding in findings:
         owners = stores.operators(directory, finding.pid) if finding.pid else []
@@ -271,6 +365,7 @@ def prepare(text, *, title, roster, names, directory, profiles, flagged):
     values, labels, scopes, operator_copies = [], [], [], {}
     flagged = {str(pid) for pid in (flagged or ())}
     for owner, items in groups.items():
+        items = [item for group in _by_store(items) for item in group]
         label = owner_names.setdefault(owner, "运营姓名未设置")
         mentioned = list(dict.fromkeys(item.pid for item in items
                                        if item.pid in flagged and not _OPPORTUNITY.search(item.compact[2])))
@@ -284,15 +379,17 @@ def prepare(text, *, title, roster, names, directory, profiles, flagged):
         if owner and private:
             private_pages = (deepcopy(pages) if len(private) == len(items)
                              else _owner_cards(title, label, [item.compact for item in private], 0))
-            private_pages.extend(_append_footer(title, private_pages, _footer([], _advice(private))))
+            private_pages.extend(_append_footer(
+                title, private_pages, _footer({owner: private}, owner_names, private=True)))
             affected = list(dict.fromkeys(item.pid for item in private))
-            operator_copies[owner] = private_pages, _workbook({owner: private}, owner_names, []), affected
+            operator_copies[owner] = private_pages, _workbook({owner: private}, owner_names), affected
 
     reserve = cards.MENTION_RESERVE if scopes and scopes[-1][0] else 0
-    pages = _append_footer(title, values, _footer(notes, _advice(findings)), reserve=reserve)
+    pages = _append_footer(title, values, _footer(groups, owner_names, summary, details), reserve=reserve)
     if pages:
         values.extend(pages)
         labels.extend(_page_labels("复盘说明", pages))
         scopes.extend((None, []) for _ in pages)
 
-    return Review(values, labels, scopes, _workbook(groups, owner_names, notes), operator_copies)
+    source = _workbook(groups, owner_names, summary=summary, details=details, appendix=appendix)
+    return Review(values, labels, scopes, source, operator_copies)

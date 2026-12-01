@@ -30,7 +30,7 @@ from sqlalchemy import select
 
 from jx_alert.ai.deepseek import DeepSeekError
 from jx_alert.notifications.cards import simple_card
-from jx_alert.reports import archive, cards, recipients, review, tasks, workbook
+from jx_alert.reports import archive, cards, recipients, review, review_paging, tasks, workbook
 from jx_alert.reports import settings as lane_settings
 from jx_alert.sparkx import stores as directory_module
 from jx_alert.sparkx.client import SparkXError
@@ -375,7 +375,7 @@ def _review_notice():
     return simple_card("广告异常复盘", "请关注本次复盘。", "orange")
 
 
-def _queue_review(db, settings, result, directory, routes, plans, config, now, layout, extra):
+def _queue_review(db, settings, result, directory, routes, plans, config, now, layout, full_cards, extra):
     ids, files, operators = [], [], {}
     day, title = extra["jx_day"], _title("review", result)
     full = [plan for plan in plans if plan["role"] == recipients.role("review", "lead")]
@@ -384,7 +384,7 @@ def _queue_review(db, settings, result, directory, routes, plans, config, now, l
             "review", result, layout.workbook_text, now, title=title), now)
         files += [archive_copy["name"]] if archive_copy else []
         for delivery in full:
-            ids += _queue_message(db, "review", day, delivery, layout.cards, archive_copy, now, extra)
+            ids += _queue_message(db, "review", day, delivery, full_cards, archive_copy, now, extra)
     if config["to_operators"]:
         for delivery in recipients.operator_deliveries(settings, routes, directory, "review", set(result["stores"]),
                                                         exclude={plan["receive_id"] for plan in full}):
@@ -470,9 +470,9 @@ def queue_morning_lane(db, settings, lane, *, now, runner=None):
     scoped = 0
     if lane == "review":
         layout = _review_layout(result, directory, names, title)
-        values = layout.cards
+        values = review_paging.combine(layout.cards)
         ids, files, scoped = _queue_review(db, settings, result, directory, routing_data, plans, config, now,
-                                           layout, extra)
+                                           layout, values, extra)
     else:
         content = result["content"]
         values = cards.report_cards(title, content, color=color)
@@ -660,7 +660,7 @@ def preview(settings, lane, *, now, db, runner=None, config=None):
 # ---------------------------------------------------------------- console test sends
 
 def queue_test(db, settings, lane, values, *, now, preview_id, stores, to_group, to_lead, mention, book=None):
-    """Queue the owner's test send of a finished preview: the same cards and its Excel copy, with no
+    """Queue the owner's test send of a finished preview: the report and its Excel copy, with no
     测试 wording (owner, Nov 2026) — only the keys, receipts and archive folder tell it apart.
 
     ``stores`` ({profile id: name}) are the stores the preview is about; with ``mention``
@@ -688,7 +688,8 @@ def queue_test(db, settings, lane, values, *, now, preview_id, stores, to_group,
         mentions = recipients.operator_mentions(settings, routing_data, directory, set(stores))
         if mentions:
             group = recipients.with_operator_mentions(group, mentions, None if lane == "review" else stores)
-    marked = cards.test_copies(values, reserve=0 if lane == "review" else cards.MENTION_RESERVE)
+    to_send = review_paging.combine(values) if lane == "review" else values
+    marked = cards.test_copies(to_send, reserve=0 if lane == "review" else cards.MENTION_RESERVE)
     lead_marked = marked if lane == "review" else cards.with_operator_line(
         marked, cards.operator_line(*recipients.responsible(directory, set(stores), stores)))
     attachment = save_book(settings, "tests", book, now) if leads or lane != "review" else None

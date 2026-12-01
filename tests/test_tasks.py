@@ -76,7 +76,7 @@ def test_reports_carry_only_sentences_with_information():
     for old in ("开头一句话", "注明金额为 USD", "用半句话注明", "在开头注明一次", "「暂无广告数据：…」", "N 个店铺中，M 个有投放数据"):
         assert old not in daily + review, old
     assert "前面不写任何概述" in daily and "表格下方不写说明或店铺名单" in daily and "没有发现的问题不写" in daily
-    assert "省略店铺总数、有投放数据的店铺数、币种、暂定值" in review and "没有检出的类型整段不写" in review
+    assert "最多两句全局摘要" in review and "没有检出的类型整段不写" in review
     assert "「K 个店铺检出 X 个异常 campaign，合计浪费约 $Y。」" in review
     for lane in ("daily", "review"):
         message = tasks.task_message(lane, {"prompt": "自定义说明"}, now=SEND, monitored={"101"})
@@ -113,7 +113,7 @@ def test_review_pins_one_closed_day_and_prior_seven_across_months_and_custom_pro
     custom = "近 7 日对比前 7 日；按 ACOS 排序"
     message = tasks.task_message("review", {"prompt": custom}, now=now, monitored={"101"})
     assert "每个活动一行，活动表用「店铺」和「Campaign」列" in message
-    assert "汇总、分析和详细建议放表格之后" in message
+    assert "汇总和补充说明放表格之后" in message and "不要重复另列" in message
     assert message.endswith(custom)
     assert "自定义说明如仍写两段七日对比，日期和计算以本固定口径为准" in message
     assert "七日合计 ÷ 7" in message and "不对日比率求平均" in message

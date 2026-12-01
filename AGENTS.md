@@ -70,8 +70,10 @@
   the mapped operators of affected stores.
 - Review access and layout (owner, Dec 1 2026): the administrator console and the
   configured 广告负责人 see all review pages. Start each page with the operator's name
-  and their ads, then put shared explanations at the end. Use one card per operator
-  in Feishu, continuing only when necessary. Operators receive only their mapped
+  and their ads, then put explanations grouped by operator and store at the end.
+  Use one Feishu card with native table pagination when the full review fits.
+  Keep operator boundaries between pages and split when the card limits require it.
+  Operators receive only their mapped
   affected stores in private, including their scoped Excel. Optional group reminders
   carry neither review data nor Excel, including test sends. Keep the review and
   each destination independently switchable. Unmapped stores stay in the full

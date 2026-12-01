@@ -57,7 +57,8 @@ def test_owner_order_compact_data_and_footer_preserve_review_details():
     assert "全店零曝光" in first
     assert "三号活动" in last and "全店无曝光" in last
     assert last.index("全店无曝光") < last.index("两家店需要控制点击成本")
-    assert "核对前三个搜索词" in last and "CPC 调至 $1.70" in last
+    assert "核对前三个搜索词" not in last and "CPC 调至 $1.70" in last
+    assert "核对前三个搜索词" in value.workbook_text
     assert "错误运营" not in first + second + last + value.workbook_text
     assert "模型自己指定的人" not in first + second + last + value.workbook_text
     assert value.workbook_text.index("**高爽**") < value.workbook_text.index("B000000001")
@@ -69,6 +70,59 @@ def test_owner_order_compact_data_and_footer_preserve_review_details():
     assert "两家店" not in source and "核对前三个搜索词" not in plain_text(copies[0])
     assert plain_text(copies[-1]).index("乙活动") < plain_text(copies[-1]).index("CPC 调至 $1.70")
     assert "降低竞价" not in plain_text(copies[-1])
+
+
+def test_review_groups_notes_by_operator_and_store_without_repeating_suggestions():
+    roster = {**ROSTER, "107": {"name": "星选:Outlet", "country": "US"}}
+    value = render("""**高花费无转化**
+| 店铺 | Campaign | 当日花费 | 建议 |
+| --- | --- | --- | --- |
+| Campx | 广泛:词组 | $31.00 | CPC 调至 1.60 |
+| FITFIZZ | 精确广告 | $42.00 | 检查搜索词 |
+| 香港川页 | 零转化广告 | $55.00 | — |
+| Campx | 自动:低 | $62.00 | CPC 调至 0.49 |
+| 星选:Outlet | 新广告 | $75.00 | — |
+
+**低花费高转化**
+| 店铺 | Campaign | 当日花费 | 建议 |
+| --- | --- | --- | --- |
+| 香港川页 | 放量广告 | $7.00 | 加出价给机会 |
+
+**复盘说明**
+**复盘说明**
+两家店共两个活动需要处理。当日 ACOS 20.93%，时段表现分化。
+多余的第三句摘要。
+1. Campx：两项活动的花费集中在宽泛词组。
+1) FITFIZZ：点击集中在同类词。
+- 星选:Outlet：最近三天的样本已包含订单。
+- 无法确认店：未归属说明。
+
+**建议动作**
+1. Campx：广泛:词组重复降价到 1.60。
+1) 香港川页：核对曝光是否来自新增搜索词。
+**活动建议**
+- Campx：自动:低重复降价到 0.49。""",
+                   {"102": [GAO], "103": [GAO], "101": [AREA], "107": [AREA]},
+                   roster=roster, flagged=("101", "102", "103", "107"))
+
+    first_grid = value.cards[0]["body"]["elements"][1]
+    assert [row["c1"] for row in first_grid["rows"]] == ["广泛:词组", "自动:低", "精确广告"]
+    complete = "\n".join(map(plain_text, value.cards))
+    assert complete.count("**复盘说明**") == 1
+    notes = complete.split("**复盘说明**")[1]
+    assert notes.index("**高爽**") < notes.index("**Campx**") < notes.index("**FITFIZZ**") < notes.index("**Stephen**")
+    assert notes.index("**香港川页**") < notes.index("**星选:Outlet**")
+    assert "两家店共两个活动" in notes and "20.93%" in notes
+    assert "两项活动的花费" in notes and "核对曝光" in notes and "最近三天的样本" in notes
+    assert notes.count("CPC 调至 1.60") == 1
+    assert not any(word in notes for word in ("重复降价", "加出价给机会", "未归属说明", "第三句"))
+    gaps = {element["content"]: element.get("margin")
+            for card in value.cards for element in card["body"]["elements"] if element["tag"] == "markdown"}
+    assert gaps["**高爽**"] == "16px 0px 0px 0px" and gaps["**FITFIZZ**"] == "4px 0px 0px 0px"
+    assert "未归属说明" in value.workbook_text and "第三句摘要" in value.workbook_text
+    personal = "\n".join(map(plain_text, value.operator_copies["ou_gao"][0]))
+    assert "CPC 调至 1.60" in personal and "检查搜索词" in personal
+    assert "两家店共两个活动" not in personal and "星选:Outlet" not in personal
 
 
 def test_ambiguous_or_conflicting_store_ids_never_assign_a_guessed_operator():
