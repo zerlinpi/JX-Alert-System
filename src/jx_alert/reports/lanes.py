@@ -396,7 +396,7 @@ def _queue_review(db, settings, result, directory, routes, plans, config, now, l
             own = save_book(settings, "review", lambda: report_book("review", result, text, now, title=title),
                             now, who=delivery["name"])
             files += [own["name"]] if own else []
-            queued = _queue_message(db, "review", day, delivery, values, own, now,
+            queued = _queue_message(db, "review", day, delivery, review_paging.combine(values), own, now,
                                     {**extra, "jx_profiles": profiles, "jx_review_scoped": True})
             if queued:
                 affected = {pid for page_uid, page_profiles in layout.scopes if page_uid == uid for pid in page_profiles}

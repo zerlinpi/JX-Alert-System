@@ -141,7 +141,7 @@ def test_review_group_message_mentions_only_operators_with_a_private_copy_and_sh
         panels = lead.payload["card"]["body"]["elements"]
         assert all(panel["tag"] == "collapsible_panel" for panel in panels)
         assert [panel["header"]["title"]["content"] for panel in panels] == ["皮泽霖", "高爽", "复盘概览"]
-        assert [panel["expanded"] for panel in panels] == [True, False, False]
+        assert all(panel["expanded"] is False for panel in panels)
         for panel, store, activity, other in [(panels[0], "香港川页", "SP-Auto", "SP-Exact"),
                                                (panels[1], "Campx", "SP-Exact", "SP-Auto")]:
             grid = panel["elements"][0]["content"]
@@ -249,7 +249,9 @@ def test_optional_private_operator_copies_hold_only_their_stores(settings, sessi
         for row, pid, found, excluded in ((private[0], "101", "SP-Auto", "SP-Exact"),
                                            (private[1], "102", "SP-Exact", "SP-Auto")):
             assert row.payload["delivery"]["profiles"] == [pid]
-            card = plain_text(row.payload["card"])
+            panel, = row.payload["card"]["body"]["elements"]
+            assert panel["tag"] == "collapsible_panel" and panel["expanded"] is False
+            card = "\n".join(element.get("content", "") for element in panel["elements"])
             assert found in card and excluded not in card and "合计浪费" not in card
         assert files(db) == [("jx_review_lead", AD_LEAD, "广告异常复盘_2026-11-22.xlsx"),
                              ("jx_review_operator", "ou_op1", "广告异常复盘_2026-11-22_皮泽霖.xlsx"),
@@ -291,6 +293,7 @@ def test_a_review_test_send_shares_full_pages_and_excel_only_with_the_lead(setti
         panels = private.payload["card"]["body"]["elements"]
         assert [panel["header"]["title"]["content"] for panel in panels] == info["review_pages"]
         assert all(panel["tag"] == "collapsible_panel" for panel in panels)
+        assert all(panel["expanded"] is False for panel in panels)
         assert files(db) == [("jx_review_lead", AD_LEAD, "广告异常复盘_2026-11-22.xlsx")]
 
 

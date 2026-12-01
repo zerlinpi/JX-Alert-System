@@ -30,7 +30,7 @@ def test_operator_panels_expand_their_own_notes_and_display_only_actual_rows():
     assert [panel["header"]["title"]["content"] for panel in (owner_a, owner_b, summary)] == [
         "运营甲", "运营乙", "复盘概览",
     ]
-    assert [panel["expanded"] for panel in (owner_a, owner_b, summary)] == [True, False, False]
+    assert all(panel["expanded"] is False for panel in (owner_a, owner_b, summary))
     assert owner_a["elements"][0]["content"].splitlines() == [
         "| 店铺 | 广告活动 | 异常 | 关键数据 |", "| --- | --- | --- | --- |",
         "| 店A | 活动0 | 订单下滑 | 广告订单 0 |", "| 店A | 活动1 | 订单下滑 | 广告订单 0 |",
@@ -76,20 +76,53 @@ def test_table_conversion_cannot_inject_rows_mentions_or_links():
     assert all(invalid not in content for invalid in ("<at", "https://", "[跳转]"))
 
 
-def test_fallback_keeps_every_original_card_when_the_combined_card_is_too_big():
+def test_oversized_report_splits_without_opening_any_operator_sections():
     row = ("款" * 300, "闪" * 300, "花" * 300, "贵" * 300)
     values = [shell(TITLE, [markdown(f"**运营{i}**"), table(HEADERS, [row] * 3)]) for i in range(2)]
 
     assert all(card_fits(value) for value in values)
-    assert combine(values) == values
+    cards = combine(values)
+    assert len(cards) == 2 and all(card_fits(card) for card in cards)
+    for i, card in enumerate(cards):
+        panel, = card["body"]["elements"]
+        assert panel["header"]["title"]["content"] == f"运营{i}" and panel["expanded"] is False
+        assert len(panel["elements"][0]["content"].splitlines()[2:]) == 3
 
 
-def test_fallback_respects_the_component_limit_even_when_the_card_fits_in_bytes():
+def test_component_limit_splits_cards_with_every_section_still_collapsed():
     notes = [markdown("店铺说明")] * 100
     values = [_card("运营甲", "店A", 1, footer=notes), shell(TITLE + " · 复盘概览", notes)]
 
     assert all(card_fits(value) for value in values)
-    assert combine(values) == values
+    cards = combine(values)
+    assert len(cards) == 2 and all(card_fits(card) for card in cards)
+    assert all(panel["expanded"] is False for card in cards for panel in card["body"]["elements"])
+    assert cards[1]["body"]["elements"][0]["elements"] == notes
+
+
+def test_single_owner_and_summary_only_reports_also_start_collapsed():
+    owner, = combine([_card("运营甲", "店A", 1)])
+    panel, = owner["body"]["elements"]
+    assert panel["expanded"] is False
+    assert panel["header"]["title"]["content"] == "运营甲"
+    summary, = combine([shell(TITLE + " · 复盘概览", [markdown("汇总")])])
+    panel, = summary["body"]["elements"]
+    assert panel["expanded"] is False
+    assert panel["header"]["title"]["content"] == "复盘概览"
+
+
+def test_oversized_continuation_keeps_every_activity_in_collapsed_sections():
+    row = ("款" * 500, "闪" * 500, "花" * 500, "贵" * 500)
+    first = shell(TITLE + "（1/2）", [markdown("**运营甲**"), table(HEADERS, [row] * 3)])
+    second = shell(TITLE + "（2/2）", [markdown("**运营甲**"), table(HEADERS, [row] * 3)])
+    assert card_fits(first) and card_fits(second)
+
+    cards = combine([first, second])
+
+    assert all(card_fits(card) for card in cards)
+    panels = [panel for card in cards for panel in card["body"]["elements"]]
+    assert all(panel["expanded"] is False and panel["tag"] == "collapsible_panel" for panel in panels)
+    assert sum(len(element["content"].splitlines()[2:]) for panel in panels for element in panel["elements"]) == 6
 
 
 def test_non_review_cards_and_incomplete_continuations_are_left_unchanged():

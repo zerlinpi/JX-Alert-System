@@ -72,8 +72,9 @@
   configured 广告负责人 see all review pages. Start each page with the operator's name
   and their ads, then place that operator's review evidence and actions immediately
   below their own table. Use one Feishu card with expandable operator sections when
-  the full review fits. Tables have only real rows. Keep the overall review summary
-  separate and split only when the card limits require it.
+  the full review fits. All Feishu review sections start collapsed, including when
+  card limits require a split. Tables have only real rows. Keep the overall review
+  summary separate.
   Operators receive only their mapped
   affected stores in private, including their scoped Excel. Optional group reminders
   carry neither review data nor Excel, including test sends. Keep the review and

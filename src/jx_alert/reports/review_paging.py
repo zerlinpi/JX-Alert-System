@@ -37,6 +37,7 @@ def _owner_page(elements):
 
 def _collect(values):
     title, _, _ = _card_number(values[0]["header"]["title"]["content"])
+    title = title.removesuffix(f" · {_OVERVIEW}")
     owners, overview = [], []
     continuation = None
     for value in values:
@@ -64,30 +65,30 @@ def _collect(values):
         else:
             return None
         continuation = (name, page + 1, count) if page < count else None
-    if owners and continuation is None:
+    if (owners or overview) and continuation is None:
         return title, owners, overview
     return None
 
 
-def _markdown_tables(rows):
+def _markdown_tables(rows, page_size=_ROWS_PER_TABLE):
     def line(cells):
         return "| " + " | ".join(cells) + " |"
 
     heading = [line(_HEADERS), line(("---",) * len(_HEADERS))]
-    for start in range(0, len(rows), _ROWS_PER_TABLE):
+    for start in range(0, len(rows), page_size):
         values = [
             line(" · ".join(md_safe(cell, 500).splitlines()) for cell in row)
-            for row in rows[start:start + _ROWS_PER_TABLE]
+            for row in rows[start:start + page_size]
         ]
         yield markdown("\n".join([*heading, *values]))
 
 
-def _panel(name, elements, *, expanded=False):
+def _panel(name, elements):
     # Native table components cannot be nested in a Feishu 2.0 collapsible panel.
     # Rich-text tables use Markdown inside a supported container child instead.
     return {
         "tag": "collapsible_panel",
-        "expanded": expanded,
+        "expanded": False,
         "header": {
             "title": {"tag": "plain_text", "content": name},
             "icon": {"tag": "standard_icon", "token": "down-small-ccm_outlined", "size": "16px 16px"},
@@ -99,20 +100,53 @@ def _panel(name, elements, *, expanded=False):
     }
 
 
+def _pack(items, fits):
+    """Split into ordered batches that fit, or return None if a single item is too large."""
+    groups, current = [], []
+    for item in items:
+        if not fits([item]):
+            return None
+        if current and not fits([*current, item]):
+            groups.append(current)
+            current = []
+        current.append(item)
+    if current:
+        groups.append(current)
+    return groups
+
+
 def combine(values):
-    """Expand an operator's table and its own evidence together, with no padded rows."""
-    if len(values) < 2:
+    """Render the review as initially collapsed sections, splitting oversized messages without opening them."""
+    if not values:
         return values
     report = _collect(values)
     if report is None:
         return values
 
     title, owners, overview = report
-    panels = [
-        _panel(name, [*_markdown_tables(rows), *notes], expanded=index == 0)
-        for index, (name, rows, notes) in enumerate(owners)
-    ]
+    color = values[0]["header"]["template"]
+    test_title = f"{title}（999/999）"
+
+    def fits(elements):
+        return card_fits(shell(test_title, elements, color))
+
     if overview:
-        panels.append(_panel(_OVERVIEW, overview))
-    result = shell(title, panels, color=values[0]["header"]["template"])
-    return [result] if card_fits(result) else values
+        owners.append((_OVERVIEW, [], overview))
+    panels = []
+    for name, rows, notes in owners:
+        def section_fits(elements):
+            return fits([_panel(name, elements)])
+
+        parts = _pack([*_markdown_tables(rows), *notes], section_fits)
+        if parts is None:
+            parts = _pack([*_markdown_tables(rows, 1), *notes], section_fits)
+        if parts is None:
+            return values
+        panels.extend(_panel(name, elements) for elements in parts)
+    messages = _pack(panels, fits)
+    if not messages:
+        return values
+    if len(messages) == 1:
+        return [shell(title, messages[0], color)]
+    return [shell(f"{title}（{index}/{len(messages)}）", elements, color)
+            for index, elements in enumerate(messages, 1)]
