@@ -76,8 +76,9 @@ def test_reports_carry_only_sentences_with_information():
     for old in ("开头一句话", "注明金额为 USD", "用半句话注明", "在开头注明一次", "「暂无广告数据：…」", "N 个店铺中，M 个有投放数据"):
         assert old not in daily + review, old
     assert "前面不写任何概述" in daily and "表格下方不写说明或店铺名单" in daily and "没有发现的问题不写" in daily
-    assert "最多两句全局摘要" in review and "没有检出的类型整段不写" in review
-    assert "「K 个店铺检出 X 个异常 campaign，合计浪费约 $Y。」" in review
+    assert "系统会从异常活动表生成概览" in review and "没有检出的类型整段不写" in review
+    review_message = tasks.task_message("review", {"prompt": "自定义说明"}, now=SEND, monitored={"101"})
+    assert "复盘概览由系统根据异常活动明细生成" in review_message
     for lane in ("daily", "review"):
         message = tasks.task_message(lane, {"prompt": "自定义说明"}, now=SEND, monitored={"101"})
         assert "每句话都要有信息量" in message and "不写统计范围、监控或有数据的店铺数、币种" in message

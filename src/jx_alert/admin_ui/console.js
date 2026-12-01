@@ -214,6 +214,7 @@
     // Latest preview job per lane (kept while the drawer is closed) and the lane shown in the drawer.
     const previews = {};
     const drawer = { lane: null, rendered: null, attention: false };
+    let skillsRequest = null;
 
     // ---------------------------------------------------------------- helpers
     function el(tag, text, className) {
@@ -824,7 +825,11 @@
     function facts(id, entries) {
       const list = $(id);
       list.replaceChildren();
-      for (const [term, value] of entries) list.append(el("dt", term), el("dd", value));
+      for (const [term, value] of entries) {
+        const dd = el("dd");
+        dd.append(value instanceof win.Node ? value : String(value ?? "—"));
+        list.append(el("dt", term), dd);
+      }
     }
 
     function renderSkills(data) {
@@ -835,12 +840,33 @@
         entries.push(["版本", `${installed.release || installed.ref || "—"}` + (installed.commit ? `（${installed.commit.slice(0, 7)}）` : "")],
           ["安装时间", formatTime(installed.installed_at)]);
       }
+      const sync = data.sync;
+      if (sync?.checked_at) entries.push(["上次检查", formatTime(sync.checked_at)]);
+      const labels = { updated: "已同步官方更新", current: "已是最新", recent: "已完成最近一次检查", busy: "其他进程正在同步，稍后可再查看" };
+      if (sync?.error || sync?.state === "error" || sync?.state === "failed") {
+        entries.push(["同步失败", sync.error || "请稍后重试。"]);
+      } else if (labels[sync?.state]) {
+        entries.push(["同步状态", labels[sync.state]]);
+      }
+      const last = sync?.last_update;
+      if (last) {
+        const changes = [["新增", last.added], ["更新", last.updated], ["移除", last.removed]].filter(([, names]) => names?.length);
+        if (changes.length) {
+          const details = el("details");
+          details.append(el("summary", changes.map(([label, names]) => `${label} ${names.length} 个`).join(" · ")));
+          for (const [label, names] of changes) details.append(el("p", label + "：" + names.join("、")));
+          entries.push(["上次变更", details]);
+        }
+      }
       if (data.latest) {
         const latest = data.latest;
         const changes = [["可新增", latest.added], ["可更新", latest.updated ?? latest.outdated],
                          ["官方已移除", latest.removed]].filter(([, names]) => names?.length);
-        entries.push(["官方最新", `${latest.release || "—"}（${latest.updated_at || "—"}）` +
-          (installed && !changes.length ? "，可用 Skills 已是最新" : "")]);
+        let version = `${latest.release || "—"}（${[latest.updated_at, latest.commit?.slice(0, 7)].filter(Boolean).join(" · ") || "—"}）`;
+        if (installed && !changes.length) {
+          version += latest.revision_changed ? "，官方提交已更新，待同步核对正文" : "，可用 Skills 已是最新";
+        }
+        entries.push(["官方最新", version]);
         for (const [label, names] of changes) entries.push([label, `${names.length} 个 · ${names.join("、")}`]);
         if (latest.blocked?.length) {
           const names = latest.blocked.map((skill) => `${skill.name}（${skill.tools.join("、")}）`);
@@ -869,8 +895,17 @@
         const status = el("div", null, "skill-state");
         status.append(badge(label));
         if (label.detail) status.append(el("span", label.detail, "muted"));
-        return row([box, name, skill.version || "—", status, (skill.mcp_tools || []).join("、"), skill.description || "—"]);
-      }), "尚未安装：点「安装 / 更新」从 GitHub 获取官方 Skills。", 6);
+        const tools = skill.mcp_tools || [], scopes = skill.scopes || [];
+        const details = el("details");
+        const counts = [`${tools.length} 个工具`];
+        if (scopes.length) counts.push(`${scopes.length} 项权限`);
+        if (skill.reference_count) counts.push(`${skill.reference_count} 份参考资料`);
+        details.append(el("summary", counts.join(" · ")));
+        if (tools.length) details.append(el("p", "工具：" + tools.join("、")));
+        if (scopes.length) details.append(el("p", "权限：" + scopes.join("、")));
+        return row([box, name, skill.version || "—", status, tools.length || scopes.length ? details : counts.join(" · "),
+          skill.description || "—"]);
+      }), "尚无官方 Skills，可点「立即同步」获取。", 6);
       const used = catalog.filter((skill) => skill.state === "on").length;
       const present = catalog.filter((skill) => skill.state !== "unsupported" && skill.state !== "not_installed");
       const writes = present.filter((skill) => skill.write).length;
@@ -907,27 +942,58 @@
       if (data) renderWrites(data);
     }
 
+    function withSkillControls(message, action) {
+      if (skillsRequest) return skillsRequest;
+      $("skills-actions").disabled = $("skills-choices").disabled = true;
+      $("skills-progress").textContent = message;
+      skillsRequest = guarded(action).finally(() => {
+        $("skills-actions").disabled = $("skills-choices").disabled = false;
+        $("skills-progress").textContent = "";
+        skillsRequest = null;
+      });
+      return skillsRequest;
+    }
+
+    function syncSkills(force = false) {
+      return withSkillControls("正在同步官方 Skills…", async () => {
+        try {
+          const data = await api("/console/api/skills/sync", { method: "POST", body: force ? { force: true } : {} });
+          renderSkills(data);
+        } catch (error) {
+          if (error.status !== 401) {
+            const installed = state.skills || await api("/console/api/skills");
+            renderSkills({ ...installed, latest: null, sync: { last_update: installed.sync?.last_update, state: "error", error: error.message } });
+          }
+          throw error;
+        }
+      });
+    }
+
     async function saveSkillChoice(box) {
       const data = state.skills;
       if (!data || !data.choices) return;
       const disabled = [...doc.querySelectorAll("#skills-rows input[data-skill]")]
         .filter((input) => !input.disabled && !input.checked).map((input) => input.dataset.skill);
-      const saved = await guarded(() => api("/console/api/skills/choices", {
-        method: "POST", body: { revision: data.choices.revision, disabled } }), box);
-      if (saved) { renderSkills(saved); toast(`${box.checked ? "已启用" : "已停用"} ${box.dataset.skill}，下次运行生效。`); }
-      else renderSkills(data);
+      await withSkillControls("正在保存启停选择…", async () => {
+        try {
+          const saved = await api("/console/api/skills/choices", { method: "POST", body: { revision: data.choices.revision, disabled } });
+          renderSkills(saved);
+          toast(`${box.checked ? "已启用" : "已停用"} ${box.dataset.skill}，下次运行生效。`);
+        } catch (error) {
+          renderSkills(data);
+          throw error;
+        }
+      });
     }
 
     async function loadSparkx() {
-      const [data, skills] = await Promise.all([guarded(() => api("/console/api/sparkx")), guarded(() => api("/console/api/skills")),
-        loadWrites()]);
+      const [data] = await Promise.all([guarded(() => api("/console/api/sparkx")), syncSkills(), loadWrites()]);
       if (data) {
         state.sparkx = data;
         setBadge($("sparkx-badge"), data.configured ? { text: "已配置", tone: "ok" } : { text: "未配置", tone: "warn" });
         facts("sparkx-facts", [["接口", data.endpoint], ["Token", data.configured ? (data.token_source === "console" ? "已保存（管理台）" : "来自环境变量") : "未配置"],
           ["更新时间", formatTime(data.updated_at)]]);
       }
-      if (skills) renderSkills(skills);
     }
 
     async function loadDeepseek() {
@@ -976,6 +1042,7 @@
       if (!loaders[view]) return;
       if (state.view !== view) scrollToTop();  // a new page starts at its top, not at the old scroll position
       state.view = view;
+      win.history.replaceState({ ...win.history.state, jxView: view }, "");
       for (const button of doc.querySelectorAll("[data-view]")) {
         if (button.dataset.view === view) button.setAttribute("aria-current", "page"); else button.removeAttribute("aria-current");
       }
@@ -994,6 +1061,9 @@
     for (const button of doc.querySelectorAll("[data-view]")) button.addEventListener("click", () => show(button.dataset.view));
     for (const button of doc.querySelectorAll("[data-go]")) button.addEventListener("click", () => show(button.dataset.go));
     for (const button of doc.querySelectorAll("[data-refresh]")) button.addEventListener("click", () => loaders[button.dataset.refresh]());
+    doc.addEventListener("visibilitychange", () => {
+      if (doc.visibilityState === "visible" && state.view === "sparkx") syncSkills();
+    });
     $("logout").addEventListener("click", async () => {
       try { await win.fetch("/console/logout", { method: "POST", credentials: "same-origin", headers: { "X-CSRF-Token": csrf } }); }
       finally { win.location.assign("/console/login"); }
@@ -1143,14 +1213,10 @@
         "Token 没有授权任何店铺。", 4);
       $("sparkx-profiles-panel").hidden = false;
     });
-    $("skills-install").addEventListener("click", async (event) => {
-      const data = await guarded(() => api("/console/api/skills/install", { method: "POST" }), event.currentTarget);
-      if (data) { renderSkills(data); toast("官方 Skills 已安装。"); }
-    });
-    $("skills-check").addEventListener("click", async (event) => {
-      const data = await guarded(() => api("/console/api/skills/check", { method: "POST" }), event.currentTarget);
-      if (data) renderSkills(data);
-    });
+    $("skills-sync").addEventListener("click", () => syncSkills(true));
+    $("skills-check").addEventListener("click", () => withSkillControls("正在读取版本差异…", async () => {
+      renderSkills(await api("/console/api/skills/check", { method: "POST" }));
+    }));
     $("skills-rows").addEventListener("change", (event) => {
       const box = event.target.closest("input[data-skill]");
       if (box) saveSkillChoice(box);
@@ -1176,8 +1242,8 @@
       renderWrites(data);
       state.overview = null;
       toast(enabled ? "广告写入已开启：负责人在飞书回复「确认执行」后才会修改。" : "广告写入已关闭，DeepSeek 只能查询。");
-      const skills = await guarded(() => api("/console/api/skills"));
-      if (skills) renderSkills(skills);
+      await skillsRequest;
+      await withSkillControls("正在读取技能状态…", async () => renderSkills(await api("/console/api/skills")));
     });
 
     // deepseek
@@ -1197,7 +1263,8 @@
       notice("deepseek-status", messages[data.status] || ("连接失败：" + data.status), data.status === "OK" ? "" : "error");
     });
 
-    show("overview");
+    const previous = win.history.state?.jxView;
+    show(Object.hasOwn(loaders, previous) ? previous : "overview");
   }
 
   return { start, statusLabel, runLabel, formatTime, parseBold, cardText, filterStores, storeCounts, siteOptions, promptValue,

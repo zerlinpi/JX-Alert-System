@@ -48,3 +48,22 @@ def test_hourly_job(monkeypatch, settings, session_factory):
     lanes_seen, sent = wire(monkeypatch, settings, session_factory)
     scheduler.hourly_job(now=HOUR)
     assert lanes_seen == ["hourly"] and len(sent) == 1
+
+
+def test_official_catalog_sync_runs_on_startup_and_hourly(monkeypatch, settings):
+    from types import SimpleNamespace
+    from jx_alert.sparkx import skills
+
+    jobs, calls = {}, []
+    capture = SimpleNamespace(add_job=lambda fn, trigger, **kw: jobs.update({kw["id"]: (fn, trigger, kw)}),
+                              start=lambda: None)
+    monkeypatch.setattr(scheduler, "get_settings", lambda: settings.model_copy(update={"scheduler_enabled": True}))
+    monkeypatch.setattr(scheduler, "init_db", lambda: None)
+    monkeypatch.setattr(scheduler, "BlockingScheduler", lambda **kw: capture)
+    monkeypatch.setattr(skills, "sync", lambda config: calls.append(config) or {"state": "current"})
+    scheduler.main()
+    fn, trigger, options = jobs["official_skills"]
+    assert trigger.interval == timedelta(hours=1) and options["next_run_time"].utcoffset() == timedelta(0)
+    assert options["max_instances"] == 1 and options.get("executor") != "sparkx"
+    fn()
+    assert len(calls) == 1

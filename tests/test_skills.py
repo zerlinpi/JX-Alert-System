@@ -26,7 +26,7 @@ MANIFEST = {"release": "v1.3.7", "updated_at": "2026-11-18", "skills": [
      "path": "sparkx-skill-platform", "description": "Needs a SparkX platform tool JX never offers."}]}
 
 
-def archive(extra=None, manifest=MANIFEST):
+def archive(extra=None, manifest=MANIFEST, commit=SHA):
     files = {
         "skills/manifest.json": json.dumps(manifest),
         "skills/sparkx-query-ads-performance/SKILL.md": "# Query Ads Performance Skill\n" + "规则" * 30000,
@@ -40,7 +40,7 @@ def archive(extra=None, manifest=MANIFEST):
         "README.md": "repo readme",
         **(extra or {})}
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz", format=tarfile.PAX_FORMAT, pax_headers={"comment": SHA}) as bundle:
+    with tarfile.open(fileobj=buffer, mode="w:gz", format=tarfile.PAX_FORMAT, pax_headers={"comment": commit}) as bundle:
         for name, text in files.items():
             data = text.encode("utf-8")
             info = tarfile.TarInfo("SparkXAI-MCP-main/" + name)
@@ -64,6 +64,16 @@ def install_fake(settings):
     """The official repository stand-in installed: three read Skills, two write Skills, and one Skill
     that needs a tool JX never offers (listed, not installed)."""
     return skills.install(settings, transport=transport(archive()))
+
+
+def manifest_transport(manifest, sha="d" * 40):
+    def get(request):
+        if str(request.url) == skills.MAIN_REF_URL:
+            return httpx.Response(200, json={"ref": "refs/heads/main", "object": {"type": "commit", "sha": sha}})
+        assert str(request.url) == skills.MANIFEST_URL.format(ref=sha)
+        return httpx.Response(200, json=manifest)
+
+    return httpx.MockTransport(get)
 
 
 def test_read_and_write_skills_are_installed_and_readable(settings):
@@ -99,7 +109,8 @@ def test_reinstall_switches_folders_and_failures_keep_the_old_install(settings):
     first = skills.install(settings, transport=transport(archive()))
     second = skills.install(settings, transport=transport(archive()))
     root = skills._root(settings)
-    assert first["folder"] != second["folder"] and not (root / first["folder"]).exists()
+    assert first["folder"] != second["folder"] and (root / first["folder"]).is_dir()
+    assert "Ratio Metric" in skills.read(settings, first, "sparkx-query-ads-performance", "references/platform-notes.md")
     with pytest.raises(skills.SkillsError):
         skills.install(settings, transport=transport(b"", status=404))
     with pytest.raises(skills.SkillsError):
@@ -114,8 +125,7 @@ def test_status_reports_outdated_skills(settings):
     skills.install(settings, transport=transport(archive()))
     newer = {**MANIFEST, "release": "v1.3.8", "skills": [{**MANIFEST["skills"][0], "version": "1.4.12"},
                                                            MANIFEST["skills"][1]]}
-    view = skills.status(settings, check=True, transport=httpx.MockTransport(
-        lambda request: httpx.Response(200, json=newer)))
+    view = skills.status(settings, check=True, transport=manifest_transport(newer))
     assert view["installed"]["release"] == "v1.3.7" and view["latest"]["outdated"] == ["sparkx-query-ads-performance"]
     assert [row["name"] for row in view["skills"]] == ["sparkx-query-ads-performance", "sparkx-weekly-ads-report",
                                                        "sparkx-edit-ads", "sparkx-promo-prep", "sparkx-query-market-data"]
@@ -131,8 +141,7 @@ def test_official_updates_list_and_add_compatible_skills_without_changing_other_
                                 "mcp_tools": ["get_ads_perf"]},
         {"name": unsupported, "path": unsupported, "version": "1.0.0",
          "mcp_tools": ["get_ads_perf"] * 41 + ["new_upstream_tool"]}]}
-    view = skills.status(settings, check=True, transport=httpx.MockTransport(
-        lambda request: httpx.Response(200, json=newer)))
+    view = skills.status(settings, check=True, transport=manifest_transport(newer))
     latest = view["latest"]
     assert latest["added"] == [newer_read]
     assert latest["updated"] == ["sparkx-query-ads-performance"]
@@ -159,8 +168,7 @@ def test_official_updates_list_and_add_compatible_skills_without_changing_other_
     assert states[unsupported] == "unsupported" and states["sparkx-edit-ads"] == "write_off"
 
 
-def test_optional_skills_can_be_switched_off_but_required_ones_stay_on(settings, monkeypatch):
-    monkeypatch.setattr(skills, "_auto_attempt", {"at": 0.0})
+def test_optional_skills_can_be_switched_off_but_required_ones_stay_on(settings):
     install_fake(settings)
     current = skills.choices(settings)
     assert current["disabled"] == [] and current["revision"] == "0" * 64
@@ -223,14 +231,101 @@ def test_a_run_offers_only_skills_whose_tools_this_token_gets(settings, monkeypa
     assert "sparkx-query-market-data" not in client.requests[0]["messages"][0]["content"]
 
 
-def test_auto_install_is_attempted_once_per_interval(settings, monkeypatch):
-    attempts = []
-    monkeypatch.setattr(skills, "_auto_attempt", {"at": 0.0})
+def test_first_agent_install_shares_checks_with_scheduler_and_retries_on_failure(settings):
+    mock = upstream(SHA, b"", status=502)
+    assert skills.ensure(settings, transport=mock) is None and skills.ensure(settings, transport=mock) is None
+    assert mock.seen == [skills.MAIN_REF_URL]
+    fresh = upstream(SHA, archive())
+    assert skills.sync(settings, force=True, transport=fresh)["state"] == "updated"
+    assert skills.ensure(settings, transport=fresh)["commit"] == SHA and len(fresh.seen) == 2
 
-    def failing(settings_, **kwargs):
-        attempts.append(1)
-        raise skills.SkillsError("offline")
 
-    monkeypatch.setattr(skills, "install", failing)
-    assert skills.ensure(settings) is None and skills.ensure(settings) is None
-    assert attempts == [1]
+def test_check_finds_new_official_commit_even_when_all_skill_versions_are_unchanged(settings):
+    initial = install_fake(settings)
+    latest = skills.status(settings, check=True, transport=manifest_transport(MANIFEST))["latest"]
+    assert latest["outdated"] == [] and latest["revision_changed"] and latest["commit"] != initial["commit"]
+    assert skills.installed(settings)["folder"] == initial["folder"]
+
+
+def upstream(commit, body, *, status=200):
+    seen = []
+
+    def handle(request):
+        seen.append(str(request.url))
+        if str(request.url) == skills.MAIN_REF_URL:
+            return httpx.Response(status, json={"ref": "refs/heads/main", "object": {"type": "commit", "sha": commit}})
+        assert str(request.url) == skills.ARCHIVE_URL.format(ref=commit)
+        return httpx.Response(200, content=body)
+
+    mock = httpx.MockTransport(handle)
+    mock.seen = seen
+    return mock
+
+
+def test_sync_tracks_new_and_edited_documents_at_exact_commit_and_keeps_choices(settings):
+    initial = install_fake(settings)
+    weekly = "sparkx-weekly-ads-report"
+    new_read = {"name": "sparkx-new-read", "path": "sparkx-new-read", "mcp_tools": ["get_ads_perf"],
+                "scopes": ["sparkx:read"]}
+    skills.save_choices(settings, [weekly], skills.choices(settings)["revision"])
+    official = {**MANIFEST, "skills": [*MANIFEST["skills"][:3], *MANIFEST["skills"][4:], new_read]}
+    updated_docs = {f"skills/{weekly}/SKILL.md": "Revised weekly report",
+                    "skills/sparkx-new-read/SKILL.md": "New read", "skills/sparkx-new-read/references/usage.md": "Usage",
+                    "skills/sparkx-skill-platform/references/scopes.md": "Platform"}
+    sha = "b" * 40
+    mock = upstream(sha, archive(updated_docs, official, sha))
+    result = skills.sync(settings, transport=mock)
+    assert mock.seen == [skills.MAIN_REF_URL, skills.ARCHIVE_URL.format(ref=sha)]
+    assert result["state"] == "updated" and result["commit"] == sha
+    assert result["last_update"]["added"] == ["sparkx-new-read"]
+    assert result["last_update"]["updated"] == ["sparkx-skill-platform", weekly]
+    assert result["last_update"]["removed"] == ["sparkx-promo-prep"]
+    view = skills.status(settings)
+    assert view["sync"] == result and view["choices"]["disabled"] == [weekly]
+    rows = {row["name"]: row for row in view["catalog"]}
+    assert rows["sparkx-new-read"]["scopes"] == ["sparkx:read"] and rows["sparkx-new-read"]["reference_count"] == 1
+    assert rows["sparkx-skill-platform"]["state"] == "unsupported" and rows["sparkx-skill-platform"]["reference_count"] == 1
+    assert "没有这个 Skill" in skills.read(settings, skills.installed(settings), "sparkx-skill-platform")
+    assert rows[weekly]["state"] == "off" and "Weekly report" in skills.read(settings, initial, weekly)
+    assert "Revised weekly report" in skills.read(settings, skills.installed(settings), weekly)
+    assert skills.sync(settings, transport=mock)["state"] == "recent" and len(mock.seen) == 2
+    assert skills.sync(settings, force=True, transport=mock)["state"] == "current"
+    assert len(mock.seen) == 3 and skills.status(settings)["sync"]["last_update"] == result["last_update"]
+
+
+def test_sync_reparses_legacy_index_at_same_sha_once(settings):
+    index = install_fake(settings)
+    index.pop("catalog_format")
+    for entry in index["catalog"]:
+        entry.pop("scopes")
+        entry.pop("reference_count")
+    skills.private_file.replace_json(skills._index_path(settings), index)
+    mock = upstream(SHA, archive())
+    result = skills.sync(settings, transport=mock)
+    assert result["state"] == "updated" and result["last_update"]["updated"] == []
+    assert skills.status(settings)["catalog"][0]["reference_count"] == 1 and len(mock.seen) == 2
+    assert skills.sync(settings, force=True, transport=mock)["state"] == "current" and len(mock.seen) == 3
+
+
+@pytest.mark.parametrize("problem", ["wrong_commit", "missing_body", "offline"])
+def test_failed_sync_keeps_last_good_and_retries(settings, problem):
+    first = install_fake(settings)
+    sha = "c" * 40
+    body = archive() if problem == "wrong_commit" else archive({"skills/sparkx-edit-ads/SKILL.md": ""}, commit=sha)
+    mock = upstream(sha, body, status=503 if problem == "offline" else 200)
+    with pytest.raises(skills.SkillsError):
+        skills.sync(settings, transport=mock)
+    before = len(mock.seen)
+    assert skills.status(settings)["sync"]["state"] == "failed" and skills.installed(settings)["folder"] == first["folder"]
+    assert skills.sync(settings, transport=mock)["state"] == "recent" and len(mock.seen) == before
+    assert skills.sync(settings, force=True, transport=upstream(sha, archive(commit=sha)))["commit"] == sha
+
+
+def test_shared_sync_lock_skips_concurrent_download(settings):
+    mock = upstream(SHA, archive())
+    with skills.private_file.locked(skills._index_path(settings)):
+        assert skills.sync(settings, force=True, transport=mock)["state"] == "busy" and not mock.seen
+        with pytest.raises(skills.SkillsError) as exc:
+            skills.install(settings, transport=mock)
+        assert exc.value.status_code == 409 and not mock.seen
+    assert skills.sync(settings, transport=mock)["state"] == "updated" and len(mock.seen) == 2

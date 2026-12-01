@@ -40,6 +40,9 @@
   optional read Skills DeepSeek uses (the required query Skills always stay on);
   write Skills cannot be ticked one by one and are offered only in write mode; a
   run offers only the Skills whose tools SparkX offers this token.
+- Sync the official SparkX Skills catalog on scheduler startup, hourly and on visiting
+  the SparkX console page. Publish complete catalogs from the verified upstream
+  commit. Preserve the last usable catalog and the owner's choices across updates.
 - The system fixes each lane's scope (completed dates, monitored stores) and output
   contract around the owner's editable task text. Hourly findings must name a
   campaign ID that SparkX returned and satisfy the owner's thresholds, or they are
@@ -74,7 +77,10 @@
   below their own table. Use one Feishu card with expandable operator sections when
   the full review fits. All Feishu review sections start collapsed, including when
   card limits require a split. Tables have only real rows. Keep the overall review
-  summary separate.
+  summary separate. Derive its comparisons from campaign rows with both the review
+  day and the prior seven-day baseline. Count each campaign once, exclude opportunities
+  and label zero-order spend as spend. Only include a storewide zero-impression
+  finding when the impression count is explicitly zero.
   Operators receive only their mapped
   affected stores in private, including their scoped Excel. Optional group reminders
   carry neither review data nor Excel, including test sends. Keep the review and

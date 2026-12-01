@@ -86,6 +86,18 @@ def outbox_job():
         logger.error("Feishu outbox failed: %s", type(exc).__name__)
 
 
+def skills_job():
+    """Keep the official catalog current even if nobody opens the console."""
+    from jx_alert.sparkx import skills
+
+    try:
+        result = skills.sync(get_settings())
+        if result["state"] == "updated":
+            logger.info("Official Skills updated to %s", result.get("commit"))
+    except skills.SkillsError as exc:
+        logger.warning("Official Skills sync unavailable: %s", exc.detail)
+
+
 def main():
     settings = get_settings()
     if not settings.scheduler_enabled:
@@ -106,6 +118,8 @@ def main():
                       max_instances=1, coalesce=True, misfire_grace_time=120)
     scheduler.add_job(outbox_job, IntervalTrigger(seconds=10), id="feishu_outbox", max_instances=1, coalesce=True,
                       misfire_grace_time=30)
+    scheduler.add_job(skills_job, IntervalTrigger(hours=1), id="official_skills", next_run_time=datetime.now(timezone.utc),
+                      max_instances=1, coalesce=True, misfire_grace_time=600)
     logger.info("Scheduler started (Beijing time, dry_run=%s, delivery=%s)", settings.app_dry_run,
                 settings.delivery_enabled())
     scheduler.start()

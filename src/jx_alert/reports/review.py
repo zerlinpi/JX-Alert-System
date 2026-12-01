@@ -1,6 +1,7 @@
 """Lay out the review by confirmed operator, with the analysis after the tables."""
 from collections import defaultdict
 from dataclasses import dataclass
+from decimal import Decimal
 import re
 
 from jx_alert.notifications.cards import card_fits, markdown, md_safe, shell, table
@@ -49,10 +50,19 @@ _LIST_PREFIX = re.compile(r"^\s*(?:[-*+]\s+|[0-9]+(?:[)）．、]|\.(?!\d))\s*)"
 _SUMMARY_HEADINGS = {"复盘说明", "复盘汇总", "复盘摘要", "异常摘要"}
 _ACTION_HEADINGS = {"建议动作", "活动建议", "操作建议", "建议"}
 _REVIEW_TITLE = re.compile(r"广告异常复盘(?:\s*[·：:]?\s*(?:\d{4}[-/年])?\d{1,2}[-/月]\d{1,2}日?)?")
-_SENTENCES = re.compile(r"[^。！？]+[。！？]?")
-_SUMMARY_LIMIT = 140
 _BLANK = {"", "—", "-", "–", "无", "N/A"}
 _ROWS_PER_CARD = 50
+_NUMBER = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"
+_OVERVIEW_NUMBERS = {
+    "amount": re.compile(rf"(?:(?:USD|美元|美金)\s*)?\$?\s*({_NUMBER}(?:\.[0-9]+)?)\s*(?:USD|美元|美金)?", re.I),
+    "orders": re.compile(rf"({_NUMBER})(?:\.0+)?\s*(?:单|个广告订单)?"),
+    "clicks": re.compile(rf"({_NUMBER})(?:\.0+)?\s*(?:次|次点击)?"),
+    "impressions": re.compile(rf"({_NUMBER})(?:\.0+)?\s*(?:次|次曝光)?"),
+    "rate": re.compile(rf"({_NUMBER}(?:\.[0-9]+)?)\s*%"),
+}
+_OVERVIEW_FIELDS = ((_SPEND, "amount"), (_AVG_SPEND, "amount"), (_ORDERS, "orders"), (_CLICKS, "clicks"),
+                    (_SALES, "amount"), (_AVG_SALES, "amount"), (_ACOS, "rate"), (_BASE_ACOS, "rate"))
+_CURRENCY = ("currency", "currencycode", "币种", "货币", "货币代码")
 
 
 @dataclass
@@ -215,16 +225,9 @@ def _store_note(line, aliases, allowed):
     return None, line
 
 
-def _brief_summary(line):
-    if len(line) <= _SUMMARY_LIMIT:
-        return line, ""
-    boundary = max(line.rfind("，", 0, _SUMMARY_LIMIT), line.rfind("；", 0, _SUMMARY_LIMIT))
-    return (line[:boundary] + "。", line[boundary + 1:].strip()) if boundary > 0 else ("", line)
-
-
 def _note_layout(notes, findings, aliases, allowed):
-    """Select brief prose for the card, retaining unmatched or extended source notes in Excel."""
-    summary, details, appendix, seen = [], defaultdict(list), [], set()
+    """Keep attributed notes with their store; Excel also retains supplementary tables and actions."""
+    details, appendix, seen = defaultdict(list), [], set()
     alert_stores = {item.pid for item in findings if not _OPPORTUNITY.search(item.compact[2])}
     structured = {item.pid for item in findings
                   if item.advice not in _BLANK and not _OPPORTUNITY.search(item.compact[2])}
@@ -252,17 +255,103 @@ def _note_layout(notes, findings, aliases, allowed):
             else:
                 details[pid].append(detail)
             continue
-        if actions or _LIST_PREFIX.match(original) or heading and _STRUCTURE.search(line) or pid is not None:
+        if actions or pid is not None or (_LIST_PREFIX.match(original) and re.search(r"[:：]", line)):
             appendix.append(("text", line, heading))
+    return details, appendix
+
+
+def _overview_number(value, kind):
+    """Parse a single unsigned figure from the USD campaign report; preserve unknowns."""
+    if len(value) > 32:
+        return None
+    found = _OVERVIEW_NUMBERS[kind].fullmatch(value)
+    return Decimal(found[1].replace(",", "")) if found else None
+
+
+def _campaign_evidence(grouped):
+    # Older reports contain names only. Resolve them to an ID only when the
+    # same store and exact name identify a single campaign in this report.
+    campaigns_by_id = defaultdict(list)
+    for (pid, name), group in grouped.items():
+        keyed = [(_value(_columns(item.headers), item.row, ("campaignid", "广告活动id", "活动id")), item)
+                 for item in group]
+        ids = {cid for cid, _ in keyed if cid not in _BLANK}
+        for cid, item in keyed:
+            if cid not in _BLANK:
+                key = ("id", cid)
+            elif len(ids) > 1:
+                continue
+            else:
+                key = ("id", next(iter(ids))) if ids else ("name", name)
+            campaigns_by_id[(pid, key)].append(item)
+
+    campaigns = []
+    for group in campaigns_by_id.values():
+        # A campaign can be flagged under multiple issue headings. Conflicting
+        # figures for the same identity cannot safely be counted or ranked.
+        measures = defaultdict(set)
+        for item in group:
+            columns = _columns(item.headers)
+            if columns.keys() & _CURRENCY and _value(columns, item.row, _CURRENCY).upper() not in {"USD", "美元", "美金"}:
+                measures.clear()
+                break
+            for labels, kind in _OVERVIEW_FIELDS:
+                value = _overview_number(_value(columns, item.row, labels), kind)
+                if value is not None:
+                    measures[labels].add(value)
+        if measures.keys() & {_SPEND, _SALES, _ACOS} and all(len(values) == 1 for values in measures.values()):
+            issues = "、".join(dict.fromkeys(item.compact[2] for item in group))
+            campaigns.append((group[0], issues, {key: next(iter(values)) for key, values in measures.items()}))
+    return campaigns
+
+
+def _overview(findings):
+    """Compare the same campaign rows, before expanding a store to its operators."""
+    grouped = defaultdict(list)
+    outages = {}
+    for item in findings:
+        store, campaign, issue, _ = item.compact
+        if not item.pid or issue in _BLANK or _OPPORTUNITY.search(issue):
             continue
-        for sentence in _SENTENCES.findall(line):
-            sentence = sentence.strip()
-            short, remaining = _brief_summary(sentence) if len(summary) < 2 else ("", sentence)
-            if short:
-                summary.append(short)
-            if remaining:
-                appendix.append(("text", remaining, False))
-    return summary, details, appendix
+        if campaign not in _BLANK:
+            grouped[(item.pid, campaign)].append(item)
+        elif _CRITICAL.search(issue):
+            impressions = _value(_columns(item.headers), item.row, ("当日曝光", "当日曝光量", "曝光", "曝光量"))
+            if _overview_number(impressions, "impressions") == 0:
+                outages[item.pid] = store
+    campaigns = _campaign_evidence(grouped)
+
+    lines = []
+    if outages:
+        names = "、".join(store[:70] for store in list(outages.values())[:3])
+        tail = f"等 {len(outages)} 家店铺" if len(outages) > 3 else ""
+        lines.append(f"{names}{tail}当日全店广告曝光为 0。")
+    comparable = [m for _, _, m in campaigns if _SPEND in m and _AVG_SPEND in m]
+    if comparable:
+        current = sum(m[_SPEND] for m in comparable)
+        previous = sum(m[_AVG_SPEND] for m in comparable)
+        delta = f"，变化 {(current / previous - 1) * 100:+.1f}%" if previous else ""
+        lines.append(f"{len(comparable)} 个可比异常活动当日合计花费 ${current:,.2f}，"
+                     f"前 7 日日均 ${previous:,.2f}{delta}。")
+    zero_orders = [m[_SPEND] for _, _, m in campaigns if m.get(_ORDERS) == 0 and m.get(_SPEND, 0) > 0]
+    if zero_orders:
+        lines.append(f"{len(zero_orders)} 个活动当日有花费、广告订单为 0，合计花费 ${sum(zero_orders):,.2f}。")
+    # Bound the overview without truncating the operator sections or their workbooks.
+    ranked = sorted(campaigns, key=lambda entry: entry[2].get(_SPEND, -1), reverse=True)
+    for item, issues, m in ranked[:3]:
+        facts = []
+        for current, previous, label in ((_SPEND, _AVG_SPEND, "当日花费"), (_SALES, _AVG_SALES, "当日广告销售额")):
+            if current in m:
+                baseline = f"（前 7 日日均 ${m[previous]:,.2f}）" if previous in m else ""
+                facts.append(f"{label} ${m[current]:,.2f}{baseline}")
+        if _ACOS in m:
+            delta = f"（较前 7 日 {m[_ACOS] - m[_BASE_ACOS]:+.1f} 个百分点）" if _BASE_ACOS in m else ""
+            facts.append(f"当日 ACOS {m[_ACOS]:f}%{delta}")
+        facts.extend(f"{m[key]:,.0f} {unit}" for key, unit in ((_CLICKS, "次点击"), (_ORDERS, "个广告订单")) if key in m)
+        if facts:
+            store, campaign = item.compact[:2]
+            lines.append(f"{store[:70]} · {campaign[:140]}（{issues[:75]}）：{'，'.join(facts)}。")
+    return lines
 
 
 def _store_sections(items, details):
@@ -387,7 +476,8 @@ def _page_labels(label, pages):
 def prepare(text, *, title, roster, names, directory, profiles, flagged):
     """Group proven directory mappings and keep the model's prose below the data."""
     findings, notes, aliases, allowed = _findings(text, roster, names, profiles)
-    summary, details, appendix = _note_layout(notes, findings, aliases, allowed)
+    details, appendix = _note_layout(notes, findings, aliases, allowed)
+    summary = _overview(findings)
     groups, owner_names = {}, {None: stores.UNMAPPED}
     for finding in findings:
         owners = stores.operators(directory, finding.pid) if finding.pid else []
@@ -421,7 +511,7 @@ def prepare(text, *, title, roster, names, directory, profiles, flagged):
 
     if summary:
         values.append(shell(f"{title} · 复盘概览",
-                            [markdown(md_safe(line, _SUMMARY_LIMIT + 1)) for line in summary], "orange"))
+                            [markdown(md_safe(line, 700)) for line in summary], "orange"))
         labels.append("复盘概览")
         scopes.append((None, []))
 

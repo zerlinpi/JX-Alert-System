@@ -648,10 +648,23 @@ class OwnerConsole:
 
     def _install_skills(self):
         try:
-            skill_store.install(self.settings)
+            result = skill_store.sync(self.settings, force=True)
         except skill_store.SkillsError as exc:
             raise ConsoleError(exc.detail, exc.status_code) from None
+        if result["state"] == "busy":
+            raise ConsoleError("另一项 Skills 同步正在进行。", 409)
         return self._skills()
+
+    def _sync_skills(self, force):
+        try:
+            result = skill_store.sync(self.settings, force=force)
+        except skill_store.SkillsError as exc:
+            view = self._skills()
+            view["sync"] = {**(view.get("sync") or {}), "state": "error", "error": exc.detail}
+            return view
+        view = self._skills()
+        view["sync"] = {**(view.get("sync") or {}), **result}
+        return view
 
     def _choose_skills(self, payload):
         if (set(payload) != {"revision", "disabled"} or not isinstance(payload["revision"], str)
@@ -824,6 +837,13 @@ class OwnerConsole:
                 raise ConsoleError("安装不接受额外参数。", 400)
             self._limit(request, "skills-install", 2, 4, "安装太频繁，请一分钟后重试。")
             return await run(self._install_skills)
+        if path == "/console/api/skills/sync":
+            if set(payload) - {"force"} or type(payload.get("force", False)) is not bool:
+                raise ConsoleError("同步参数无效。", 400)
+            force = payload.get("force", False)
+            if force:
+                self._limit(request, "skills-sync-force", 2, 4, "刚刚已检查，请一分钟后重试。")
+            return await run(self._sync_skills, force)
         if path == "/console/api/skills/check":
             if payload:
                 raise ConsoleError("检查不接受额外参数。", 400)
@@ -842,7 +862,7 @@ class OwnerConsole:
                    "deepseek", "skills", "sparkx/write", "deliveries", "archive", "archive/file"]
         api_post = ["sparkx", "sparkx/test", "stores/refresh", "stores/save", "recipients/company", "recipients/ad",
                     "groups", "members/refresh", "reports", "reports/preview", "reports/test-send", "deepseek",
-                    "deepseek/test", "skills/install", "skills/check", "skills/choices", "sparkx/write"]
+                    "deepseek/test", "skills/install", "skills/sync", "skills/check", "skills/choices", "sparkx/write"]
         routes = [Route("/", self.root), Route("/console", self.home), Route("/console/", self.home),
                   Route("/console/login", self.login, methods=["GET", "POST"]),
                   Route("/console/assets/{asset}", self.asset),

@@ -52,6 +52,7 @@ const view = (id) => ({ job: id, ...jobs[id].state });
 // The Skills page as the server answers it: the official catalog with each Skill's state.
 let installedNewSkill = false;
 let disabledSkills = [];
+let syncResult = "updated", releaseSync;
 const skillsView = (disabled, latest = null) => ({
   installed: { release: installedNewSkill ? "v1.4.1" : "v1.3.7", commit: "b72b914b8", installed_at: "2026-11-24T02:00:00Z" },
   skills: [{ name: "sparkx-query-ads-performance", version: "1.4.11", description: "Query metrics.", mcp_tools: ["get_ads_perf"], required: true }],
@@ -64,7 +65,8 @@ const skillsView = (disabled, latest = null) => ({
       state: "missing_tools", tools: ["get_market_search_perf"] },
     { name: "sparkx-edit-ads", version: "1.3.0", description: "Edit.", mcp_tools: ["batch_update_ads"], required: true, write: true,
       state: writeOn ? "on" : "write_off", tools: writeOn ? [] : ["batch_update_ads"] },
-    ...(installedNewSkill ? [{ name: "sparkx-new-read", version: "1.0.0", state: "on", write: false, required: false }] : []),
+    ...(installedNewSkill ? [{ name: "sparkx-new-read", version: "1.0.0", state: "on", write: false, required: false,
+      mcp_tools: ["get_ads_perf"], scopes: ["ads:read"], reference_count: 3 }] : []),
     { name: "sparkx-future-tool", version: "0.1.0", description: "Needs a tool JX never offers.", mcp_tools: ["list_skills"], required: false,
       write: false, state: "unsupported", tools: ["list_skills"] }],
   choices: { revision: disabled.length ? "7".repeat(64) : "0".repeat(64), disabled },
@@ -108,7 +110,13 @@ const responses = {
     added: ["sparkx-new-read"], updated: ["sparkx-edit-ads"], removed: ["sparkx-retired"],
     outdated: ["sparkx-edit-ads", "sparkx-new-read"],
     blocked: [{ name: "sparkx-future-tool", version: "0.1.0", tools: ["list_skills"] }] }),
-  "POST /console/api/skills/install": () => { installedNewSkill = true; return skillsView(disabledSkills); },
+  "POST /console/api/skills/sync": async () => {
+    if (!installedNewSkill) await new Promise((resolve) => { releaseSync = resolve; });
+    installedNewSkill = true;
+    return { ...skillsView(disabledSkills), sync: { state: syncResult, checked_at: "2026-12-01T02:00:00Z",
+      last_update: { added: ["sparkx-new-read"], updated: [], removed: [] },
+      error: syncResult === "error" ? "官方目录暂时无法访问" : null } };
+  },
   "GET /console/api/reports": () => ({ revision: "2".repeat(64), updated_at: null, lanes, default_prompts: defaults, max_prompt: 4000 }),
   "POST /console/api/reports": (body) => ({ revision: "3".repeat(64), updated_at: "2026-11-24T01:00:00Z", lanes: body.lanes, default_prompts: defaults }),
   "POST /console/api/reports/preview": (body) => {
@@ -349,11 +357,24 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
 
   click(doc.querySelector('[data-view="sparkx"]'));
   await tick();
+  click(doc.querySelector('[data-view="sparkx"]'));
+  await tick();
+  checks.push(["first open automatically syncs and protects choices from overlapping requests",
+    count("POST /console/api/skills/sync") === 1 && Object.keys(last("POST /console/api/skills/sync").body).length === 0
+    && $("skills-actions").disabled && $("skills-choices").disabled && $("skills-progress").textContent.includes("正在同步")
+    && window.history.state.jxView === "sparkx"]);
+  releaseSync();
+  await tick();
   checks.push(["sparkx facts", $("sparkx-facts").textContent.includes("已保存（管理台）") && $("sparkx-badge").textContent === "已配置"]);
-  checks.push(["skills listed", $("skills-rows").textContent.includes("sparkx-query-ads-performance") && $("skills-facts").textContent.includes("v1.3.7")
+  checks.push(["skills listed", $("skills-rows").textContent.includes("sparkx-query-ads-performance") && $("skills-facts").textContent.includes("v1.4.1")
+    && $("skills-facts").textContent.includes("已同步官方更新") && !$("skills-actions").disabled && !$("skills-choices").disabled
+    && $("skills-facts").querySelector("details summary").textContent === "新增 1 个" && $("skills-facts").textContent.includes("新增：sparkx-new-read")
     && $("tool-chips").children.length === 2]);
   const skillBox = (name) => $("skills-rows").querySelector(`input[data-skill="${name}"]`);
-  checks.push(["every official skill shows its state", $("skills-rows").children.length === 5
+  const newDetails = skillBox("sparkx-new-read").closest("tr").querySelector("details");
+  checks.push(["new entries include parsed metadata", !newDetails.open && newDetails.querySelector("summary").textContent === "1 个工具 · 1 项权限 · 3 份参考资料"
+    && newDetails.textContent.includes("ads:read") && newDetails.textContent.includes("get_ads_perf")]);
+  checks.push(["every official skill shows its state", $("skills-rows").children.length === 6
     && skillBox("sparkx-query-ads-performance").checked && skillBox("sparkx-query-ads-performance").disabled
     && skillBox("sparkx-weekly-ads-report").checked && !skillBox("sparkx-weekly-ads-report").disabled
     && !skillBox("sparkx-edit-ads").checked && skillBox("sparkx-edit-ads").disabled
@@ -362,7 +383,7 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
     && $("skills-rows").textContent.includes("写入（随「广告写入」开关）")
     && $("skills-rows").textContent.includes("需要本系统不提供的工具：list_skills")
     && $("skills-rows").textContent.includes("当前 SparkX Token 没有提供")
-    && $("skills-summary").textContent === "已安装 4 个（写入 1 个），使用中 2 个；1 个需要本系统不提供的工具，未安装"]);
+    && $("skills-summary").textContent === "已安装 5 个（写入 1 个），使用中 3 个；1 个需要本系统不提供的工具，未安装"]);
   checks.push(["the write switch starts off and lists who may write", $("writes-badge").textContent === "已关闭（只读）"
     && !$("writes-enabled").checked && $("writes-confirm-row").hidden && $("writes-facts").textContent.includes("老板、广告主管")
     && $("writes-facts").textContent.includes("确认执行") && $("writes-facts").textContent.includes("batch_update_ads")
@@ -401,18 +422,51 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
   checks.push(["checking shows new, updated, removed, and blocked skills without installing", skillFacts.includes("可新增1 个 · sparkx-new-read")
     && skillFacts.includes("可更新1 个 · sparkx-edit-ads") && skillFacts.includes("官方已移除1 个 · sparkx-retired")
     && skillFacts.includes("暂不可安装1 个需要未接入工具 · sparkx-future-tool（list_skills）")
-    && skillBox("sparkx-new-read") === null && count("POST /console/api/skills/install") === 0]);
-  click($("skills-install"));
+    && count("POST /console/api/skills/sync") === 1]);
+  responses["POST /console/api/skills/check"] = () => skillsView(disabledSkills, {
+    release: "v1.4.1", commit: "d123456789", revision_changed: true, added: [], updated: [], removed: [] });
+  click($("skills-check"));
   await tick();
-  checks.push(["install adds the official read skill, preserving choices and write safeguards", skillBox("sparkx-new-read").checked
+  const documentChanges = $("skills-facts").textContent;
+  checks.push(["a new source revision with identical manifest versions is pending document verification",
+    documentChanges.includes("d123456") && documentChanges.includes("官方提交已更新，待同步核对正文")
+    && !documentChanges.includes("已是最新")]);
+  syncResult = "current";
+  click($("skills-sync"));
+  await tick();
+  checks.push(["manual recheck forces sync, preserving choices and write safeguards", last("POST /console/api/skills/sync").body.force === true
+    && $("skills-facts").textContent.includes("已是最新") && skillBox("sparkx-new-read").checked
     && !skillBox("sparkx-weekly-ads-report").checked && skillBox("sparkx-edit-ads").disabled && !skillBox("sparkx-edit-ads").checked
     && !skillBox("sparkx-future-tool").checked && skillBox("sparkx-future-tool").disabled]);
+  syncResult = "error";
+  click($("skills-sync"));
+  await tick();
+  checks.push(["an unavailable upstream keeps the installed catalog visible and shows the reason",
+    $("skills-facts").textContent.includes("同步失败官方目录暂时无法访问") && skillBox("sparkx-new-read").checked
+    && !$("skills-choices").disabled && !skillBox("sparkx-weekly-ads-report").checked]);
+  const beforeTabReturn = count("POST /console/api/skills/sync");
+  const visibility = (value) => {
+    Object.defineProperty(doc, "visibilityState", { configurable: true, value });
+    doc.dispatchEvent(new window.Event("visibilitychange"));
+  };
+  visibility("hidden");
+  await tick();
+  checks.push(["a hidden tab makes no sync request", count("POST /console/api/skills/sync") === beforeTabReturn]);
+  syncResult = "recent";
+  visibility("visible");
+  await tick();
+  checks.push(["returning to Skills shows the latest server state", count("POST /console/api/skills/sync") === beforeTabReturn + 1
+    && Object.keys(last("POST /console/api/skills/sync").body).length === 0
+    && $("skills-facts").textContent.includes("已完成最近一次检查") && !$("skills-facts").textContent.includes("同步失败")]);
   click($("sparkx-test"));
   await tick();
   checks.push(["sparkx test", !$("sparkx-profiles-panel").hidden && $("sparkx-status").textContent.includes("授权 1 家")]);
 
   click(doc.querySelector('[data-view="deepseek"]'));
   await tick();
+  visibility("hidden"); visibility("visible");
+  await tick();
+  checks.push(["other console pages do not trigger Skills sync on tab return", count("POST /console/api/skills/sync") === beforeTabReturn + 1]);
   checks.push(["deepseek form", $("deepseek-model").options.length === 2 && $("deepseek-model").value === "deepseek-flash"
     && $("deepseek-thinking").checked && $("deepseek-timeout").value === "120"]);
   checks.push(["bot badge", $("bot-badge").textContent === "已开启"]);

@@ -264,9 +264,36 @@ def test_skills_status_and_install(console, monkeypatch):
     headers = login(console)
     view = console.get("/console/api/skills").json()
     assert view["installed"] is None and "get_ads_perf" in view["read_tools"] and "batch_update_ads" not in view["read_tools"]
-    monkeypatch.setattr(skill_store, "install", lambda settings: (_ for _ in ()).throw(skill_store.SkillsError("离线")))
+    monkeypatch.setattr(skill_store, "sync", lambda settings, force: (_ for _ in ()).throw(skill_store.SkillsError("离线")))
     failed = console.post("/console/api/skills/install", json={}, headers=headers)
     assert failed.status_code == 502 and failed.json()["error"] == "离线"
+
+
+def test_skills_sync_uses_official_source_and_keeps_catalog_on_failure(console, settings, monkeypatch):
+    from test_skills import install_fake
+
+    install_fake(settings)
+    path = "/console/api/skills/sync"
+    calls = []
+
+    def sync(_settings, *, force):
+        calls.append(force)
+        if force:
+            raise skill_store.SkillsError("官方目录暂时无法访问")
+        return {"state": "current", "commit": "a" * 40}
+
+    monkeypatch.setattr(skill_store, "sync", sync)
+    assert console.post(path, json={}).status_code == 401
+    headers = login(console)
+    assert console.post(path, json={}, headers={"origin": ORIGIN}).status_code == 403
+    for invalid in ({"force": "true"}, {"url": "https://example.org/catalog"}):
+        assert console.post(path, json=invalid, headers=headers).status_code == 400
+    assert not calls
+    current = console.post(path, json={}, headers=headers).json()
+    assert current["sync"]["state"] == "current" and current["catalog"]
+    failure = console.post(path, json={"force": True}, headers=headers).json()
+    assert failure["catalog"] == current["catalog"] and failure["sync"]["error"] == "官方目录暂时无法访问"
+    assert failure["sync"]["state"] == "error" and calls == [False, True]
 
 
 def test_optional_skills_can_be_switched_off_and_on(console, settings):

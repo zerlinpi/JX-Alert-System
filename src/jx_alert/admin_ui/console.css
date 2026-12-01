@@ -152,6 +152,9 @@ td.col-actions { text-align: end; }
 .skills-table td:first-child { width: 48px; text-align: center; }
 .skills-table td:nth-child(2), .skills-table td:nth-child(3) { white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; }
 .skills-table input[type="checkbox"] { width: 16px; height: 16px; }
+.skills-table details { min-width: 9em; overflow-wrap: anywhere; }
+.skills-table summary, #skills-facts summary { color: var(--accent-dark); cursor: pointer; }
+.skills-table details p, #skills-facts details p { margin-top: 4px; overflow-wrap: anywhere; }
 .skill-name span.muted, .skill-state span.muted { display: block; font-size: 12px; font-family: inherit; }
 .skill-state { min-width: 120px; }
 .write-log td { vertical-align: top; }

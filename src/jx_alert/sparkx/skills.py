@@ -19,12 +19,12 @@ from datetime import datetime, timezone
 import io
 import json
 import logging
+import os
 from pathlib import Path, PurePosixPath
 import re
 import secrets
 import shutil
 import tarfile
-import threading
 import time
 
 import httpx
@@ -36,6 +36,7 @@ _LOG = logging.getLogger(__name__)
 REPOSITORY = "SparkXAI/SparkXAI-MCP"
 ARCHIVE_URL = "https://codeload.github.com/SparkXAI/SparkXAI-MCP/tar.gz/{ref}"
 MANIFEST_URL = "https://raw.githubusercontent.com/SparkXAI/SparkXAI-MCP/{ref}/skills/manifest.json"
+MAIN_REF_URL = f"https://api.github.com/repos/{REPOSITORY}/git/ref/heads/main"
 MAX_ARCHIVE = 40 * 1024 * 1024
 MAX_FILE = 1024 * 1024
 MAX_TOTAL = 24 * 1024 * 1024
@@ -44,9 +45,8 @@ READ_CHUNK = 40_000
 _NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,63}")
 _FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,120}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,120}){0,4}")
 _REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,80}")
-_AUTO_RETRY = 30 * 60
-_auto_lock = threading.Lock()
-_auto_attempt = {"at": 0.0}
+_CHECK_INTERVAL = 15 * 60
+_FAILURE_INTERVAL = 5 * 60
 
 
 class SkillsError(RuntimeError):
@@ -94,9 +94,13 @@ def catalog(manifest):
         if (isinstance(name, str) and _NAME.fullmatch(name) and isinstance(path, str) and _NAME.fullmatch(path)
                 and isinstance(tools, list) and tools and all(isinstance(tool, str) for tool in tools)):
             tools = list(dict.fromkeys(tools))
+            scopes = entry.get("scopes", [])
+            if not isinstance(scopes, list) or not all(isinstance(scope, str) for scope in scopes):
+                raise SkillsError("官方 Skill 的权限清单格式无法识别。")
             kind = "read" if set(tools) <= READ_TOOLS else "write" if set(tools) <= KNOWN_TOOLS else "unsupported"
             found.append({"name": name, "path": path, "version": str(entry.get("version") or "")[:20],
                           "description": str(entry.get("description") or "")[:600],
+                          "scopes": list(dict.fromkeys(scopes)),
                           "mcp_tools": [tool[:80] for tool in tools[:40]],
                           "required": entry.get("required") is True, "kind": kind,
                           "installable": kind != "unsupported",
@@ -262,67 +266,93 @@ def _extract(archive):
     return manifest, files, sha
 
 
-def install(settings, *, ref="main", transport=None):
-    """Download the official repository archive and switch to its read and write Skills.
-
-    An archive without any read Skill is refused (the old install stays): the query Skills are
-    what every run reads first.
-    """
-    if not isinstance(ref, str) or not _REF.fullmatch(ref) or ".." in ref:
-        raise SkillsError("Skills 版本参数无效。", 400)
-    manifest, files, commit = _extract(_download(ref, transport))
-    chosen = [entry for entry in selected(manifest) if "SKILL.md" in files.get(entry["path"], {})]
+def _publish(settings, ref, transport, *, expected_commit=None):
+    """Prepare a complete generation, then replace the active index. Caller holds the index lock."""
+    try:
+        manifest, files, commit = _extract(_download(expected_commit or ref, transport))
+    except (tarfile.TarError, EOFError, OSError):
+        raise SkillsError("SparkX Skills 压缩包无法读取。") from None
+    if expected_commit and commit != expected_commit:
+        raise SkillsError("Skills 压缩包版本与官方提交不一致。")
+    entries = catalog(manifest)
+    names = {entry["name"] for entry in entries}
+    if len(entries) != len(manifest["skills"]) or len(names) != len(entries):
+        raise SkillsError("官方清单有重复或无效的 Skill。")
+    chosen = selected(manifest)
+    if any(not files.get(entry["path"], {}).get("SKILL.md", "").strip() for entry in chosen):
+        raise SkillsError("官方压缩包缺少清单中的 Skill 正文。")
     if not any(not entry["write"] for entry in chosen):
         raise SkillsError("官方清单中没有可安装的只读 Skill。")
-    listed = [{key: value for key, value in entry.items() if key != "path"} for entry in catalog(manifest)]
+    reference_counts = {entry["name"]: sum(path.startswith("references/") for path in files.get(entry["path"], {}))
+                        for entry in entries}
+    listed = [{**{key: value for key, value in entry.items() if key != "path"},
+               "reference_count": reference_counts[entry["name"]]} for entry in entries]
     release = str(manifest.get("release") or "")[:20]
     root = _root(settings)
     folder = re.sub(r"[^A-Za-z0-9._-]", "-", f"{release or ref}-{(commit or secrets.token_hex(4))[:7]}")[:60]
     folder += "-" + secrets.token_hex(3)
     staging = root / ("." + folder)
+    destination = root / folder
+    previous = installed(settings)
     try:
-        root.mkdir(parents=True, exist_ok=True)
-        with private_file.locked(_index_path(settings)):
-            previous = installed(settings)
-            for entry in chosen:
-                for relative, text in files[entry["path"]].items():
-                    target = staging / entry["name"] / relative
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_text(text, encoding="utf-8")
-                entry["files"] = sorted(files[entry["path"]])
-                entry.pop("path")
-            staging.rename(root / folder)
-            index = {"version": 1, "source": REPOSITORY, "ref": ref, "commit": commit, "release": release,
-                     "manifest_updated_at": str(manifest.get("updated_at") or "")[:20],
-                     "installed_at": datetime.now(timezone.utc).isoformat(), "folder": folder, "skills": chosen,
-                     "catalog": listed}
+        for entry in chosen:
+            texts = files[entry.pop("path")]
+            for relative, text in texts.items():
+                target = staging / entry["name"] / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+            entry["files"] = sorted(texts)
+            entry["reference_count"] = reference_counts[entry["name"]]
+        if previous:
+            # Existing runs pin a folder while they read references across multiple model turns.
+            os.utime(root / previous["folder"])
+        staging.rename(destination)
+        index = {"version": 1, "catalog_format": 2, "source": REPOSITORY, "ref": ref, "commit": commit, "release": release,
+                 "manifest_updated_at": str(manifest.get("updated_at") or "")[:20],
+                 "installed_at": datetime.now(timezone.utc).isoformat(), "folder": folder, "skills": chosen,
+                 "catalog": listed}
+        try:
             private_file.replace_json(_index_path(settings), index)
-            if previous and previous["folder"] != folder:
-                shutil.rmtree(root / previous["folder"], ignore_errors=True)
-    except private_file.Busy:
-        raise SkillsError("Skills 正在由另一个进程安装，请稍后刷新。", 409) from None
-    except (OSError, ValueError):
-        raise SkillsError("Skills 无法写入运行目录，请检查 data 目录权限。", 503) from None
+        except (OSError, ValueError):
+            shutil.rmtree(destination, ignore_errors=True)
+            raise
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+    try:
+        cutoff = time.time() - 24 * 60 * 60
+        for old in root.iterdir():
+            if (old != destination and re.fullmatch(r"[A-Za-z0-9._-]+-[a-f0-9]{7}-[a-f0-9]{6}", old.name)
+                    and old.is_dir() and not old.is_symlink() and old.stat().st_mtime < cutoff):
+                shutil.rmtree(old, ignore_errors=True)
+    except OSError:
+        _LOG.warning("SparkX Skills: could not clean up a retired generation")
     _LOG.info("SparkX Skills installed: release %s, %d skills", release or ref, len(chosen))
     return index
 
 
+def install(settings, *, ref="main", transport=None):
+    """Install a specified upstream ref under the same process-shared lock as automatic sync."""
+    if not isinstance(ref, str) or not _REF.fullmatch(ref) or ".." in ref:
+        raise SkillsError("Skills 版本参数无效。", 400)
+    try:
+        with private_file.locked(_index_path(settings)):
+            return _publish(settings, ref, transport)
+    except private_file.Busy:
+        raise SkillsError("Skills 正在由另一个进程安装，请稍后刷新。", 409) from None
+    except (OSError, ValueError):
+        raise SkillsError("Skills 无法写入运行目录，请检查 data 目录权限。", 503) from None
+
+
 def ensure(settings, *, transport=None):
-    """The installed index; installs once (then at most every 30 minutes) when missing."""
+    """Return the active snapshot immediately, or bootstrap through the process-shared sync."""
     index = installed(settings)
     if index is not None:
         return index
-    with _auto_lock:
-        if time.monotonic() - _auto_attempt["at"] < _AUTO_RETRY and _auto_attempt["at"]:
-            return None
-        _auto_attempt["at"] = time.monotonic()
     try:
-        return install(settings, transport=transport)
+        sync(settings, transport=transport)
     except SkillsError as exc:
         _LOG.warning("SparkX Skills auto-install failed: %s", exc.detail)
-        return None
+    return installed(settings)
 
 
 def latest_manifest(*, ref="main", transport=None):
@@ -337,6 +367,92 @@ def latest_manifest(*, ref="main", transport=None):
         raise SkillsError("服务器无法连接 GitHub，无法检查 Skills 更新。") from None
     except ValueError:
         raise SkillsError("官方清单无法解析。") from None
+
+
+def _latest_commit(transport):
+    try:
+        with httpx.Client(timeout=20.0, follow_redirects=False, trust_env=False, transport=transport) as client:
+            response = client.get(MAIN_REF_URL)
+        if response.status_code != 200:
+            raise SkillsError(f"检查官方 Skills 版本失败（GitHub 返回 {response.status_code}）。")
+        ref = response.json()
+        obj = ref.get("object") if isinstance(ref, dict) and ref.get("ref") == "refs/heads/main" else None
+        sha = obj.get("sha") if isinstance(obj, dict) and obj.get("type") == "commit" else None
+        if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha):
+            return sha
+    except httpx.HTTPError:
+        raise SkillsError("服务器无法连接 GitHub，无法检查 Skills 更新。") from None
+    except ValueError:
+        pass
+    raise SkillsError("无法识别官方 Skills 提交版本。")
+
+
+def _sync_record(settings):
+    try:
+        state = private_file.read_json(_root(settings) / "sync.json", max_bytes=128 * 1024)
+    except ValueError:
+        state = None
+    return state if isinstance(state, dict) else {}
+
+
+def _same_documents(root, previous, index, name):
+    old = root / previous["folder"] / name
+    new = root / index["folder"] / name
+    if not old.is_dir() or not new.is_dir():
+        return not old.exists() and not new.exists()  # Two catalog-only entries.
+    try:
+        old_files = {path.relative_to(old) for path in old.rglob("*") if path.is_file()}
+        new_files = {path.relative_to(new) for path in new.rglob("*") if path.is_file()}
+        return old_files == new_files and all((old / path).read_bytes() == (new / path).read_bytes() for path in old_files)
+    except OSError:
+        return False
+
+
+def _changes(settings, previous, index):
+    old = {entry["name"]: entry for entry in (previous or {}).get("catalog", [])}
+    new = {entry["name"]: entry for entry in index["catalog"]}
+    updated = [name for name in new.keys() & old.keys()
+               if (any(new[name].get(key) != value for key, value in old[name].items())
+                   or not _same_documents(_root(settings), previous, index, name))]
+    return {"added": sorted(new.keys() - old.keys()), "updated": sorted(updated),
+            "removed": sorted(old.keys() - new.keys())}
+
+
+def sync(settings, *, force=False, transport=None):
+    """Check official main and publish a pinned snapshot once across scheduler, browsers and releases."""
+    path = _root(settings) / "sync.json"
+    try:
+        with private_file.locked(_index_path(settings)):
+            index, last = installed(settings), _sync_record(settings)
+            checked_at = datetime.now(timezone.utc)
+            try:
+                elapsed = (checked_at - datetime.fromisoformat(last["checked_at"])).total_seconds()
+            except (KeyError, TypeError, ValueError):
+                elapsed = -1
+            failed = last.get("state") == "failed"
+            if (not force and 0 <= elapsed < (_FAILURE_INTERVAL if failed else _CHECK_INTERVAL)
+                    and (failed or index and index.get("catalog_format") == 2 and index["commit"] == last.get("commit"))):
+                return {**last, "state": "recent"}
+            record = {"checked_at": checked_at.isoformat(), "commit": (index or {}).get("commit"), "error": None,
+                      "last_update": last.get("last_update")}
+            try:
+                head = _latest_commit(transport)
+                if index and index.get("commit") == head and index.get("catalog_format") == 2:
+                    record["state"] = "current"
+                else:
+                    updated = _publish(settings, "main", transport, expected_commit=head)
+                    record.update(state="updated", commit=head,
+                                  last_update={"commit": head, "at": updated["installed_at"],
+                                               **_changes(settings, index, updated)})
+            except SkillsError as exc:
+                private_file.replace_json(path, {**record, "state": "failed", "error": exc.detail})
+                raise
+            private_file.replace_json(path, record)
+            return record
+    except private_file.Busy:
+        return {**_sync_record(settings), "state": "busy"}
+    except (OSError, ValueError):
+        raise SkillsError("Skills 同步记录或目录无法写入，请检查 data 目录权限。", 503) from None
 
 
 def _kind(entry):
@@ -372,6 +488,7 @@ def status(settings, *, check=False, transport=None, offered=None, write_on=Fals
     """
     index = installed(settings)
     view = {"installed": None, "skills": [], "catalog": [], "choices": None, "latest": None, "error": None,
+            "sync": _sync_record(settings),
             "offered_tools": sorted(offered) if offered is not None else None}
     try:
         current = choices(settings)
@@ -382,23 +499,25 @@ def status(settings, *, check=False, transport=None, offered=None, write_on=Fals
         view["installed"] = {key: index.get(key) for key in ("release", "commit", "ref", "installed_at",
                                                              "manifest_updated_at")}
         view["skills"] = [{key: entry.get(key) for key in ("name", "version", "description", "mcp_tools", "required",
-                                                             "write")} for entry in index["skills"]]
+                                                             "write", "scopes", "reference_count")} for entry in index["skills"]]
         listed = index.get("catalog") or index["skills"]
         names, off = {entry["name"] for entry in index["skills"]}, set(current["disabled"])
         for entry in listed:
             state, tools = _state(entry, names, off, offered, write_on)
             view["catalog"].append({key: entry.get(key) for key in ("name", "version", "description", "mcp_tools",
-                                                                    "required")}
+                                                                    "required", "scopes", "reference_count")}
                                    | {"write": _kind(entry) == "write", "state": state, "tools": tools})
     if check:
         try:
-            manifest = latest_manifest(transport=transport)
+            head = _latest_commit(transport)
+            manifest = latest_manifest(ref=head, transport=transport)
             upstream = {entry["name"]: entry for entry in catalog(manifest)}
             current = {entry["name"]: entry.get("version") for entry in view["skills"]}
             compatible = {name: entry["version"] for name, entry in upstream.items() if entry["installable"]}
             added = sorted(compatible.keys() - current.keys())
             updated = sorted(name for name in compatible.keys() & current.keys() if compatible[name] != current[name])
             view["latest"] = {"release": str(manifest.get("release") or "")[:20],
+                              "commit": head, "revision_changed": not index or head != index.get("commit"),
                               "updated_at": str(manifest.get("updated_at") or "")[:20],
                               "outdated": sorted(added + updated), "added": added, "updated": updated,
                               "removed": sorted(current.keys() - upstream.keys()),
@@ -452,7 +571,13 @@ if __name__ == "__main__":
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
     if sys.argv[1:2] == ["install"]:
-        result = install(get_settings(), ref=sys.argv[2] if len(sys.argv) > 2 else "main")
+        settings = get_settings()
+        if sys.argv[2:3] and sys.argv[2] != "main":
+            result = install(settings, ref=sys.argv[2])
+        else:
+            if sync(settings, force=True)["state"] == "busy":
+                sys.exit("Skills 正在同步。")
+            result = installed(settings)
         print(json.dumps({"release": result["release"], "commit": result["commit"],
                           "skills": [(entry["name"], entry["version"]) for entry in result["skills"]]},
                          ensure_ascii=False))

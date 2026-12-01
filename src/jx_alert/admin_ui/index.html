@@ -245,9 +245,10 @@
               <span class="badge" id="skills-badge"></span></div>
             <div class="panel-body">
               <dl class="facts" id="skills-facts"></dl>
-              <p class="hint">检查更新后可安装新增的官方 Skill。已保存的启停选择会保留。</p>
-              <div class="actions-end"><button type="button" class="button secondary" id="skills-check">检查更新</button>
-                <button type="button" class="button primary" id="skills-install">安装 / 更新</button></div>
+              <p class="hint">后台每小时检查官方更新。新增技能会自动列入下方目录，已保存的启停选择继续生效。</p>
+              <p class="hint" id="skills-progress" role="status"></p>
+              <fieldset class="actions-end" id="skills-actions" aria-label="同步官方 Skills"><button type="button" class="button secondary" id="skills-check">查看版本差异</button>
+                <button type="button" class="button primary" id="skills-sync">立即同步</button></fieldset>
             </div>
           </section>
         </div>
@@ -255,9 +256,9 @@
           <div class="panel-head"><div><h2 id="skills-list-title">选择使用的 Skills</h2>
             <p class="muted">勾选的只读 Skill 提供给 DeepSeek（三条通知和飞书问答），改动下次运行生效。基础查询 Skill 始终启用；写入 Skill 不能单独勾选，随「广告写入」开关一起启用，只用于负责人在飞书里的修改。</p></div>
             <span class="muted" id="skills-summary"></span></div>
-          <div class="table-scroll"><table class="skills-table"><thead><tr><th scope="col">启用</th><th scope="col">Skill</th>
-            <th scope="col">版本</th><th scope="col">状态</th><th scope="col">用到的工具</th><th scope="col">用途</th></tr></thead>
-            <tbody id="skills-rows"></tbody></table></div>
+          <fieldset id="skills-choices" aria-labelledby="skills-list-title"><div class="table-scroll"><table class="skills-table"><thead><tr><th scope="col">启用</th><th scope="col">Skill</th>
+            <th scope="col">版本</th><th scope="col">状态</th><th scope="col">工具与资料</th><th scope="col">用途</th></tr></thead>
+            <tbody id="skills-rows"></tbody></table></div></fieldset>
         </section>
         <section class="panel" aria-labelledby="writes-title">
           <div class="panel-head"><div><h2 id="writes-title">广告写入</h2>
