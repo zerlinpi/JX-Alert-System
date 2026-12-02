@@ -10,6 +10,7 @@ _OVERVIEW = "复盘概览"
 _ROWS_PER_TABLE = 5
 _CONTINUATION = re.compile(r"(.+)（([1-9][0-9]*)/([1-9][0-9]*)）")
 _OWNER = re.compile(r"\*\*([^*\r\n]+)\*\*")
+_NOTES_HEADING = markdown("**复盘说明**")
 
 
 def _card_number(title):
@@ -20,16 +21,23 @@ def _card_number(title):
     return title, 1, 1
 
 
-def _owner_page(elements):
-    if len(elements) < 2 or elements[0].get("tag") != "markdown" or elements[1].get("tag") != "table":
+def _owner_page(elements, *, allow_notes_only):
+    if len(elements) < 2 or elements[0].get("tag") != "markdown":
         return None
     name = _OWNER.fullmatch(elements[0].get("content", ""))
-    grid = elements[1]
-    columns = grid["columns"]
-    if not name or tuple(column["display_name"] for column in columns) != _HEADERS or not grid["rows"]:
+    if not name:
         return None
-    rows = [tuple(row[column["name"]] for column in columns) for row in grid["rows"]]
-    notes = elements[2:]
+    first = elements[1]
+    if first.get("tag") == "table":
+        columns = first["columns"]
+        if tuple(column["display_name"] for column in columns) != _HEADERS or not first["rows"]:
+            return None
+        rows = [tuple(row[column["name"]] for column in columns) for row in first["rows"]]
+        notes = elements[2:]
+    elif allow_notes_only and first == _NOTES_HEADING and len(elements) > 2:
+        rows, notes = [], elements[1:]
+    else:
+        return None
     if any(element.get("tag") not in {"markdown", "hr"} for element in notes):
         return None
     return name[1], rows, notes
@@ -50,7 +58,7 @@ def _collect(values):
             continue
         if base != title or overview or page > count:
             return None
-        owner = _owner_page(elements)
+        owner = _owner_page(elements, allow_notes_only=continuation is not None)
         if owner is None:
             return None
         name, rows, notes = owner
@@ -59,7 +67,7 @@ def _collect(values):
         elif continuation == (name, page, count):
             _, previous_rows, previous_notes = owners[-1]
             previous_rows.extend(rows)
-            if notes and previous_notes and notes[0] == previous_notes[0] == markdown("**复盘说明**"):
+            if notes and previous_notes and notes[0] == previous_notes[0] == _NOTES_HEADING:
                 notes = notes[1:]
             previous_notes.extend(notes)
         else:
@@ -142,7 +150,8 @@ def combine(values):
             parts = _pack([*_markdown_tables(rows, 1), *notes], section_fits)
         if parts is None:
             return values
-        panels.extend(_panel(name, elements) for elements in parts)
+        panels.extend(_panel(name if len(parts) == 1 else f"{name}（{index}/{len(parts)}）", elements)
+                      for index, elements in enumerate(parts, 1))
     messages = _pack(panels, fits)
     if not messages:
         return values

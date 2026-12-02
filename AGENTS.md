@@ -81,6 +81,8 @@
   day and the prior seven-day baseline. Count each campaign once, exclude opportunities
   and label zero-order spend as spend. Only include a storewide zero-impression
   finding when the impression count is explicitly zero.
+  Keep all matched store notes and activity evidence and actions in the review.
+  Split long notes into ordered, collapsed continuation cards at the message limit.
   Operators receive only their mapped
   affected stores in private, including their scoped Excel. Optional group reminders
   carry neither review data nor Excel, including test sends. Keep the review and

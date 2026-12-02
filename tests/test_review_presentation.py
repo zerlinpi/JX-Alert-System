@@ -265,3 +265,40 @@ def test_long_owner_review_uses_sized_continuations_without_losing_campaigns():
         assert len(rows) == rendered.count("建议动作：处理建议-") and all(row["c1"][:7] in rendered for row in rows)
     full_data = [part for part in workbook.blocks(result.workbook_text) if part[0] == "table"]
     assert len(full_data[0][3]) == 75 and full_data[0][3][-1][-1] == "处理建议-074"
+
+
+def test_full_store_explanation_and_activity_advice_survive_owner_continuations():
+    long_reason = "当天点击下降。" * 1200 + "长说明的完整结尾。"
+    evidence = "核查流量结构。" * 220 + "补充依据的完整结尾。"
+    advice = "核对搜索词投放。" * 220 + "处理步骤的完整结尾 https://example.test"
+    data = f"""| 店铺 | 广告活动 | 异常 | 当日花费 | 异常依据 | 建议 |
+| --- | --- | --- | --- | --- | --- |
+| Campx | 测试活动 | 订单下降 | $100.00 | {evidence} | {advice} |
+
+**复盘说明**
+- Campx：{long_reason}
+- Campx：第二条说明。
+- Campx：第三条说明。
+- Campx：第四条说明。
+"""
+    value = render(data, {"102": [GAO]})
+    assert value.labels[-1] == "复盘概览" and len(value.cards) > 2
+    pages = value.cards[:-1]
+    assert all(card_fits(card, cards.MENTION_RESERVE if scope[0] else 0)
+               for card, scope in zip(pages, value.scopes))
+    assert sum(len(element["rows"]) for page in pages for element in page["body"]["elements"]
+               if element["tag"] == "table") == 1
+    assert all(page["body"]["elements"][0]["content"] == "**高爽**" for page in pages)
+    chunks = [element["content"] for page in pages for element in page["body"]["elements"][1:]
+              if element["tag"] == "markdown" and element["content"] != "**复盘说明**"]
+    full_text = "".join(chunks)
+    assert long_reason in full_text and long_reason in value.workbook_text
+    assert "第四条说明。" in full_text
+    assert "补充依据：" + evidence in full_text
+    safe_advice = advice.replace("https://", "https：//")
+    assert "建议动作：" + safe_advice in full_text and "https://" not in full_text
+    private_pages, private_source, _ = value.operator_copies["ou_gao"]
+    private = "".join(plain_text(page) for page in private_pages)
+    assert "处理步骤的完整结尾 https：//example.test" in private and advice in private_source
+    assert "补充依据的完整结尾" not in private + private_source
+    assert "长说明的完整结尾" not in private + private_source

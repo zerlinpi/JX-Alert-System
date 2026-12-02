@@ -52,6 +52,7 @@ _ACTION_HEADINGS = {"建议动作", "活动建议", "操作建议", "建议"}
 _REVIEW_TITLE = re.compile(r"广告异常复盘(?:\s*[·：:]?\s*(?:\d{4}[-/年])?\d{1,2}[-/月]\d{1,2}日?)?")
 _BLANK = {"", "—", "-", "–", "无", "N/A"}
 _ROWS_PER_CARD = 50
+_NOTE_CHARS = 1200
 _NUMBER = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)"
 _OVERVIEW_NUMBERS = {
     "amount": re.compile(rf"(?:(?:USD|美元|美金)\s*)?\$?\s*({_NUMBER}(?:\.[0-9]+)?)\s*(?:USD|美元|美金)?", re.I),
@@ -193,27 +194,48 @@ def _by_store(findings):
 
 def _owner_cards(title, label, items, *, details=None, private=False, reserve=0):
     heading = markdown(f"**{md_safe(label, 48)}**")
+    pages, shown_stores = [], set()
 
-    def make(values, suffix=""):
+    def elements(values):
         rows = [(*item.compact[:3], _metrics(_columns(item.headers), item.row, private=True))
                 if private else item.compact for item in values]
         grid = table(_HEADERS, rows, page_size=8)
         grid["row_height"] = "high"
-        return shell(title + suffix, [heading, grid, *_footer(values, details, private=private)], color="orange")
+        return [heading, grid, *_footer(values, details, shown_stores, private=private)]
 
-    chunks, current = [], []
+    def fits(page):
+        return card_fits(shell(title + "（999/999）", page, color="orange"), 0 if pages else reserve)
+
+    def finish(values):
+        page = elements(values)
+        if fits(page):
+            pages.append(page)
+        else:
+            # A single activity can have enough notes to fill several cards.
+            # Keep its table once, then continue the notes under the same owner.
+            _, grid, section, *notes = page
+            part = [heading, grid]
+            for note in notes:
+                candidate = [*part, note] if section in part else [*part, section, note]
+                if fits(candidate):
+                    part = candidate
+                else:
+                    pages.append(part)
+                    part = [heading, section, note]
+            pages.append(part)
+        shown_stores.update(item.pid for item in values)
+
+    current = []
     for item in items:
         candidate = current + [item]
-        if current and (len(candidate) > _ROWS_PER_CARD or not card_fits(make(candidate, "（999/999）"), reserve)):
-            chunks.append(current)
+        if current and (len(candidate) > _ROWS_PER_CARD or not fits(elements(candidate))):
+            finish(current)
             current = []
-            reserve = 0
         current.append(item)
     if current:
-        chunks.append(current)
-    if len(chunks) == 1:
-        return [make(chunks[0])]
-    return [make(chunk, f"（{index}/{len(chunks)}）") for index, chunk in enumerate(chunks, 1)]
+        finish(current)
+    return [shell(title + (f"（{index}/{len(pages)}）" if len(pages) > 1 else ""), page, color="orange")
+            for index, page in enumerate(pages, 1)]
 
 
 def _store_note(line, aliases, allowed):
@@ -381,43 +403,79 @@ def _review_facts(columns, row):
             if values]
 
 
+def _note_text(value):
+    return md_safe(value, len(value))
+
+
+def _note_chunks(text, limit=_NOTE_CHARS):
+    """Split escaped text into card components, preferring sentence boundaries."""
+    while len(text) > limit:
+        stop = max(text.rfind(mark, limit // 2, limit) for mark in "。！？；\n ")
+        stop = stop + 1 if stop >= 0 else limit
+        yield text[:stop]
+        text = text[stop:]
+    if text:
+        yield text
+
+
+def _joined_note_chunks(paragraphs):
+    """Keep short activity notes together and split longer ones between paragraphs."""
+    current = ""
+    for line in paragraphs:
+        separator = "\n\n" if current else ""
+        for chunk in _note_chunks(line):
+            combined = current + separator + chunk
+            if len(combined) > _NOTE_CHARS:
+                yield current
+                current = chunk
+            else:
+                current = combined
+            separator = ""
+    if current:
+        yield current
+
+
 def _activity_note(item, reasons, *, private):
     campaign, issue = item.compact[1:3]
     if _OPPORTUNITY.search(issue):
-        return ""
+        return ()
     columns = _columns(item.headers)
     facts = _review_facts(columns, item.row)
     evidence = _value(columns, item.row, _EVIDENCE) if not private else "—"
     if not any((facts, evidence not in _BLANK, item.advice not in _BLANK)):
-        return ""
+        return ()
     if campaign not in _BLANK:
-        lines = [f"**{md_safe(campaign, 140)}**"]
+        lines = [f"**{chunk}**" for chunk in _note_chunks(_note_text(campaign), _NOTE_CHARS - 4)]
     else:
         lines = []
     if issue not in _BLANK:
-        lines.append(f"异常：{md_safe(issue, 100)}")
+        lines.append(f"异常：{_note_text(issue)}")
     lines.extend(facts)
     if evidence not in _BLANK and stores._look(evidence) not in reasons:
-        lines.append(f"补充依据：{md_safe(evidence, 350)}")
+        lines.append(f"补充依据：{_note_text(evidence)}")
     if item.advice not in _BLANK:
-        lines.append(f"建议动作：{md_safe(item.advice, 350)}")
-    return "\n\n".join(lines)
+        lines.append(f"建议动作：{_note_text(item.advice)}")
+    return tuple(lines)
 
 
-def _footer(items, details, *, private=False):
+def _footer(items, details, shown_stores, *, private=False):
     """Place each store's notes below the activities on this owner's page."""
     body = []
     for store, reasons, group in _store_sections(items, details or {}):
-        reasons = reasons[:3]
         described = {stores._look(reason) for reason in reasons}
         activity_notes = list(dict.fromkeys(note for item in group
                                             if (note := _activity_note(item, described, private=private))))
+        if group[0].pid in shown_stores:
+            reasons = []
         if not reasons and not activity_notes:
             continue
         heading = markdown(f"**{md_safe(store, 70)}**")
         heading["margin"] = "4px 0px 0px 0px"
-        body += [heading, *(markdown(md_safe(reason, 350)) for reason in reasons),
-                 *(markdown(note) for note in activity_notes)]
+        body.append(heading)
+        for reason in reasons:
+            body.extend(markdown(chunk) for chunk in _note_chunks(_note_text(reason)))
+        for note in activity_notes:
+            body.extend(markdown(chunk) for chunk in _joined_note_chunks(note))
     return [markdown("**复盘说明**"), *body] if body else []
 
 

@@ -122,7 +122,29 @@ def test_oversized_continuation_keeps_every_activity_in_collapsed_sections():
     assert all(card_fits(card) for card in cards)
     panels = [panel for card in cards for panel in card["body"]["elements"]]
     assert all(panel["expanded"] is False and panel["tag"] == "collapsible_panel" for panel in panels)
+    assert [panel["header"]["title"]["content"] for panel in panels] == [
+        f"运营甲（{index}/{len(panels)}）" for index in range(1, len(panels) + 1)
+    ]
     assert sum(len(element["content"].splitlines()[2:]) for panel in panels for element in panel["elements"]) == 6
+
+
+def test_note_only_continuations_keep_all_text_in_collapsed_panels():
+    heading = markdown("**复盘说明**")
+    notes = [markdown(f"{index}、" + "说明依据" * 300 + f"完整结尾{index}。") for index in range(9)]
+    values = [_card("运营甲", "店A", 1, suffix="（1/3）", footer=(heading, *notes[:3]))]
+    for index in (2, 3):
+        segment = notes[3 * (index - 1):3 * index]
+        values.append(shell(f"{TITLE}（{index}/3）", [markdown("**运营甲**"), heading, *segment], "orange"))
+    assert all(card_fits(card) for card in values)
+
+    cards = combine(values)
+
+    assert len(cards) > 1 and all(card_fits(card) for card in cards)
+    panels = [panel for card in cards for panel in card["body"]["elements"]]
+    assert all(panel["tag"] == "collapsible_panel" and panel["expanded"] is False for panel in panels)
+    contents = [element for panel in panels for element in panel["elements"]]
+    assert contents[0]["content"].endswith("| 店A | 活动0 | 订单下滑 | 广告订单 0 |")
+    assert contents[1:] == [heading, *notes]
 
 
 def test_non_review_cards_and_incomplete_continuations_are_left_unchanged():
@@ -132,3 +154,6 @@ def test_non_review_cards_and_incomplete_continuations_are_left_unchanged():
     other = shell(TITLE, [markdown("演示"), table(("统计日期", "综合指标"), [("11/30", "10")])])
     mixed = [other, _card("运维甲", "店A", 1)]
     assert combine(mixed) == mixed
+
+    lone_note = shell(TITLE, [markdown("**运维甲**"), markdown("**复盘说明**"), markdown("其他内容")])
+    assert combine([lone_note]) == [lone_note]

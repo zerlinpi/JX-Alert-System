@@ -275,6 +275,30 @@ def test_review_preview_and_excel_show_one_marketplace_day_and_its_baseline(sett
     assert "前 7 日基准日期（美西）：2026-11-15 ~ 2026-11-21" in strings
 
 
+def test_scheduled_review_delivers_complete_long_note_and_scopes_its_continuations(settings, session_factory):
+    from jx_alert.notifications.cards import card_fits
+
+    map_operators(settings, {"101": ("ou_op1", "皮泽霖"), "102": ("ou_op2", "高爽")})
+    notes = "".join(f"先核对第{number:03d}项搜索词的曝光与订单。" for number in range(500))
+    tail = "不要直接调整全部广告。"
+    content = lane_result("review")["content"] + f"\n\n**复盘说明**\n- Campx：{notes}{tail}"
+    runner = runner_for({"review": lane_result("review", content=content)})
+    with session_factory() as db:
+        result = lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner)
+        db.commit()
+        assert result["status"] == "QUEUED"
+        messages = [row.payload["card"] for row in rows(db) if row.chat_id == AD_LEAD]
+        assert len(messages) > 1 and all(card_fits(card) for card in messages)
+        panels = [p for card in messages for p in card["body"]["elements"]]
+        assert all(p["tag"] == "collapsible_panel" and not p["expanded"] for p in panels)
+        lead_text = "".join(e.get("content", "") for p in panels for e in p["elements"])
+        assert notes + tail in lead_text and lead_text.count(tail) == 1
+        assert not any(tail in str(row.payload["card"]) for row in rows(db) if row.chat_id in {GROUP_CHAT, "ou_op1"})
+        lead_book = next(row for row in rows(db, excel=True) if row.chat_id == AD_LEAD)
+        assert notes + tail in excel_strings(settings, lead_book)
+        assert lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner)["status"] == "ALREADY_COMPLETE"
+
+
 def test_a_review_test_send_shares_full_pages_and_excel_only_with_the_lead(settings, session_factory):
     map_operators(settings, {"101": ("ou_op1", "皮泽霖"), "102": ("ou_op2", "高爽")})
     with session_factory() as db:
