@@ -20,3 +20,15 @@ jobs:
       - run: npm install --no-save jsdom@24 && node tests/ui/console.smoke.cjs
       - run: ruff check .
       - run: pytest -q
+  local-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Boot and verify an isolated local installation
+        run: |
+          sample=$(mktemp -d "$RUNNER_TEMP/jx-local-ci.XXXXXX")
+          git archive HEAD | tar -x -C "$sample"
+          cd "$sample"
+          python3 scripts/init_local.py
+          python3 tests/local_deploy_smoke.py

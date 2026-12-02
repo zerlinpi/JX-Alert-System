@@ -1,0 +1,59 @@
+# For a separate local installation. Combine with docker-compose.yml.
+services:
+  app:
+    ports: !reset []
+    volumes:
+      - local_data:/app/data
+
+  console:
+    environment:
+      CONSOLE_PUBLIC_URL: https://localhost:8443
+      CONSOLE_FORWARDED_ALLOW_IPS: 127.0.0.1
+    # The HTTPS proxy shares this network namespace. Only its TLS port is published.
+    ports: !override
+      - "127.0.0.1:8443:8443"
+    volumes:
+      - local_data:/app/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import urllib.request;
+          request = urllib.request.Request('http://127.0.0.1:8002/console/login',
+          headers={'Host': 'localhost:8443', 'X-Forwarded-Proto': 'https'});
+          urllib.request.urlopen(request, timeout=3).close()
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  local-https:
+    image: caddy:2-alpine
+    profiles: ["console"]
+    restart: unless-stopped
+    network_mode: service:console
+    depends_on:
+      console:
+        condition: service_healthy
+        restart: true
+      app:
+        condition: service_healthy
+    volumes:
+      - ./deploy/Caddyfile.local:/etc/caddy/Caddyfile:ro
+      - local_caddy_data:/data
+      - local_caddy_config:/config
+
+  scheduler:
+    volumes:
+      - local_data:/app/data
+
+  bot:
+    volumes:
+      - local_data:/app/data
+
+volumes:
+  local_data:
+  local_caddy_data:
+  local_caddy_config:

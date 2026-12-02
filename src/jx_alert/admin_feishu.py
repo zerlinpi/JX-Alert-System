@@ -219,10 +219,19 @@ def joined_chats(settings, *, selected=None):
 
 # ---------------------------------------------------------------- report group
 
+def _editable_group(settings, routing):
+    alias = settings.feishu_daily_report_chat_id
+    if alias and not routing.get("groups"):
+        _require_app(settings)
+        return alias, {}
+    return _group(settings, routing)
+
+
 def current_group(settings):
     _, routing, revision = snapshot(settings)
-    alias, group = _group(settings, routing)
-    return {"chat_id": group["chat_id"], "name": group_label(group, alias), "alias": alias, "revision": revision,
+    alias, group = _editable_group(settings, routing)
+    return {"chat_id": group.get("chat_id"), "name": group_label(group, alias) if group else None,
+            "alias": alias, "revision": revision,
             "verified_members": len(group.get("verified_member_open_ids") or []) or None}
 
 
@@ -242,19 +251,20 @@ def save_group(settings, chat_id, revision, confirmed):
     raw, routing, current = snapshot(settings)
     if current != revision:
         raise MappingError(409, _CONFLICT)
-    alias, group = _group(settings, routing)
+    alias, group = _editable_group(settings, routing)
     chats = joined_chats(settings, selected=chat_id)
     roster = members(settings, chat_id)
     updated = {**group, "chat_id": chat_id, "display_name": chats[chat_id],
                "admin_open_ids": [uid for uid in group.get("admin_open_ids", []) if uid in roster],
                "verified_member_open_ids": sorted(roster)}
-    if chat_id != group["chat_id"]:
+    if chat_id != group.get("chat_id"):
         now = datetime.now(timezone.utc).isoformat()
-        updated.update(notifications_changed_at=now,
-                       retired_chat_ids={**group.get("retired_chat_ids", {}), group["chat_id"]: now})
+        updated["notifications_changed_at"] = now
+        if group:
+            updated["retired_chat_ids"] = {**group.get("retired_chat_ids", {}), group["chat_id"]: now}
     if updated == group:
         return current_group(settings)
-    routing["groups"][alias] = updated
+    routing.setdefault("groups", {})[alias] = updated
     write_routing(settings, raw, routing, "notification-group")
     _LOG.info("Notification group selection saved")
     return current_group(settings)

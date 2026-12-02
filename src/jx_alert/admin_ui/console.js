@@ -570,6 +570,7 @@
     function renderRecipients() {
       const data = state.recipients;
       $("current-group").textContent = (data.group_detail && data.group_detail.name) || data.group || "未设置";
+      $("load-groups").textContent = data.group_detail?.chat_id || data.group ? "更换" : "选择通知群";
       for (const kind of ["company", "ad"]) {
         const names = leadNames(data[kind]);
         const chip = $("lead-" + kind);
@@ -1138,12 +1139,23 @@
       $("group-select").replaceChildren(...data.chats.map((chat) => {
         const option = el("option", chat.name); option.value = chat.id; option.selected = chat.id === data.chat_id; return option;
       }));
+      if (!data.chat_id) {
+        const prompt = el("option", "请选择通知群");
+        prompt.value = "";
+        prompt.disabled = true;
+        $("group-select").prepend(prompt);
+        $("group-select").value = "";
+      }
+      $("group-confirm-text").textContent = data.chat_id
+        ? "我确认更换通知群。旧群待发消息将停止发送。"
+        : "我确认将通知发送到所选群聊。";
       $("group-confirm").checked = false;
       $("group-change").hidden = false;
     });
     $("group-cancel").addEventListener("click", () => { $("group-change").hidden = true; });
     $("save-group").addEventListener("click", async (event) => {
-      if (!$("group-confirm").checked) { toast("请先勾选确认更换范围。", "warn"); return; }
+      if (!$("group-select").value) { toast("请选择通知群。", "warn"); return; }
+      if (!$("group-confirm").checked) { toast("请先勾选确认通知群。", "warn"); return; }
       const body = { chat_id: $("group-select").value, revision: state.groups.revision, confirmed: true };
       const data = await guarded(() => api("/console/api/groups", { method: "POST", body }), event.currentTarget);
       if (data) { $("group-change").hidden = true; toast("通知群已保存：" + data.name); state.members = null; loadNotifications(); }

@@ -93,6 +93,36 @@ def test_switching_the_report_group_retires_the_old_chat(settings, feishu):
         admin_feishu.save_group(settings, "oc_new", saved["revision"], False)
 
 
+def test_first_group_requires_owner_selection_and_live_roster(settings, feishu):
+    from jx_alert.notifications.routing import ApplicationRoutingError, report_group_delivery
+
+    path = Path(settings.feishu_routing_file)
+    path.unlink()  # A fresh installation has no routing file.
+    view = admin_feishu.list_groups(settings)
+    assert view["chat_id"] is None and view["name"] is None and len(view["chats"]) == 2
+    assert not path.exists()
+    with pytest.raises(ApplicationRoutingError):
+        report_group_delivery(settings, {})
+    with pytest.raises(admin_feishu.MappingError):
+        admin_feishu.save_group(settings, "oc_new", view["revision"], False)
+    saved = admin_feishu.save_group(settings, "oc_new", view["revision"], True)
+    group = routing_file(settings)["groups"][view["alias"]]
+    assert saved["chat_id"] == "oc_new" and group["verified_member_open_ids"] == sorted(ROSTER)
+    assert group["notifications_changed_at"] and "retired_chat_ids" not in group
+    with pytest.raises(admin_feishu.MappingError) as stale:
+        admin_feishu.save_group(settings, "oc_reports", view["revision"], True)
+    assert stale.value.status_code == 409
+
+
+def test_misconfigured_alias_cannot_replace_an_existing_group(settings, feishu):
+    changed = settings.model_copy(update={"feishu_daily_report_chat_id": "typo"})
+    path = Path(changed.feishu_routing_file)
+    before = path.read_bytes()
+    with pytest.raises(admin_feishu.MappingError):
+        admin_feishu.list_groups(changed)
+    assert path.read_bytes() == before
+
+
 def test_verified_people_refreshes_the_cached_roster(settings, feishu):
     people = admin_feishu.verified_people(settings, ["ou_new", "ou_op1"])
     assert people == [{"open_id": "ou_new", "name": "新同事"}, {"open_id": "ou_op1", "name": "皮泽霖"}]

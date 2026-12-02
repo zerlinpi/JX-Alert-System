@@ -5,6 +5,8 @@ __pycache__
 .pytest_cache
 .ruff_cache
 .env
+.jx-local-*
+jx-local-root.crt
 data
 backups
 node_modules

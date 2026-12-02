@@ -38,6 +38,10 @@ src/jx_alert/
 
 详见：[通知内容与规则](docs/NOTIFICATIONS.md) · [管理台](docs/CONSOLE.md) · [飞书机器人](docs/FEISHU_BOT.md) · [部署、迁移与回滚](docs/DEPLOY.md)。
 
+## 本地部署
+
+可以在没有公网 IP 的电脑或内网服务器上运行。飞书通过出站长连接接收消息，管理台通过本机 HTTPS 访问。在新目录初始化后，默认只启动预览所需的服务。详见[本地部署与切换步骤](docs/LOCAL.md)。
+
 ## 本地测试
 
 ```sh
