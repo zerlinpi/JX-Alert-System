@@ -195,6 +195,24 @@ def test_only_feishus_own_error_answers_count_as_a_definite_refusal(monkeypatch,
     assert getattr(error.value, "code", None) == code
 
 
+@pytest.mark.parametrize("http_status", [200, 400])
+def test_card_refusal_retains_only_the_numeric_subcode(monkeypatch, http_status):
+    from jx_alert.notifications.cards import simple_card
+
+    def handler(request):
+        if request.url.path.endswith("/internal"):
+            return token_response()
+        return httpx.Response(http_status, json={"code": 230099,
+            "msg": "Failed to create card content, ext=ErrCode: 11310; ErrMsg: t-test-token"})
+
+    mock_http(monkeypatch, handler)
+    client = FeishuAppClient("cli_test", "secret")
+    with pytest.raises(FeishuRejected) as error:
+        client.send_card(simple_card("复盘", "正文"), receive_id="oc_operations", idempotency_key="review-key")
+    assert error.value.code == 230099 and error.value.subcode == 11310
+    assert "t-test-token" not in str(error.value)
+
+
 def test_a_reaction_puts_the_emoji_on_the_original_message(monkeypatch):
     seen = []
 

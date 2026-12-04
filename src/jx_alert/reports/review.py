@@ -64,6 +64,7 @@ _OVERVIEW_NUMBERS = {
 _OVERVIEW_FIELDS = ((_SPEND, "amount"), (_AVG_SPEND, "amount"), (_ORDERS, "orders"), (_CLICKS, "clicks"),
                     (_SALES, "amount"), (_AVG_SALES, "amount"), (_ACOS, "rate"), (_BASE_ACOS, "rate"))
 _CURRENCY = ("currency", "currencycode", "币种", "货币", "货币代码")
+_UNLISTED = "本次复盘未列出以下店铺的异常活动。"
 
 
 @dataclass
@@ -73,6 +74,7 @@ class Review:
     scopes: list[tuple[str | None, list[str]]]
     workbook_text: str
     operator_copies: dict[str, tuple[list[dict], str, list[str]]]
+    affected_profiles: list[str]
 
 
 @dataclass
@@ -87,7 +89,8 @@ class _Finding:
 def _alias_index(roster, names, profiles):
     allowed = {str(pid) for pid in profiles}
     aliases = defaultdict(set)
-    for pid in allowed & roster.keys():
+    # Resolve collisions against the roster before limiting delivery to monitored stores.
+    for pid in roster:
         for alias in (names.get(pid), roster[pid].get("name")):
             if alias and (key := stores._look(alias)):
                 aliases[key].add(pid)
@@ -102,7 +105,7 @@ def _match(name, profile, aliases, allowed):
         return profile if name in _BLANK or profile in matches else None
     if profile not in _BLANK:
         return None
-    return next(iter(matches)) if len(matches) == 1 else None
+    return next(iter(matches & allowed), None) if len(matches) == 1 else None
 
 
 def _columns(headers):
@@ -112,6 +115,11 @@ def _columns(headers):
 def _value(columns, row, labels):
     return next((row[index] for label in labels if (index := columns.get(label)) is not None
                  and row[index] not in _BLANK), "—")
+
+
+def _has_alert(item):
+    issue = item.compact[2]
+    return issue not in _BLANK and not _OPPORTUNITY.search(issue)
 
 
 def _without_people(headers, rows):
@@ -531,9 +539,55 @@ def _page_labels(label, pages):
             if len(pages) > 1 else [label])
 
 
-def prepare(text, *, title, roster, names, directory, profiles, flagged):
+def _status_copy(title, label, shop_names):
+    """Send the scoped status if this operator has no resolved findings in the review."""
+    label_line = markdown(f"**{md_safe(label, 48)}**")
+    scope_heading = markdown("**复盘范围**")
+    elements = [markdown(_UNLISTED), *(markdown(part) for part in _note_chunks(
+        "、".join(_note_text(name) for name in shop_names)))]
+    parts, current = [], []
+    for element in elements:
+        if current and not card_fits(shell(f"{title}（999/999）",
+                                           [label_line, scope_heading, *current, element], "orange")):
+            parts.append(current)
+            current = []
+        current.append(element)
+    parts.append(current)
+    pages = [shell(title + (f"（{index}/{len(parts)}）" if len(parts) > 1 else ""),
+                   [label_line, scope_heading, *items], "orange") for index, items in enumerate(parts, 1)]
+    excel = "\n\n".join((f"**{label}**", "**复盘范围**", _UNLISTED, "、".join(shop_names)))
+    return pages, excel
+
+
+def _private_copies(title, roster, names, directory, allowed, groups, owner_names):
+    profiles_by_owner = defaultdict(list)
+    for pid in sorted(allowed, key=int):
+        for owner in stores.operators(directory, pid):
+            uid = owner["open_id"]
+            profiles_by_owner[uid].append(pid)
+            name = stores.clean_name(owner["name"])
+            if name and not name.startswith("ou_"):
+                owner_names.setdefault(uid, name)
+    result = {}
+    for owner, profiles in profiles_by_owner.items():
+        label = owner_names.setdefault(owner, "运营姓名未设置")
+        scope = set(profiles)
+        items = [item for group in _by_store(groups.get(owner, ())) for item in group if item.pid in scope]
+        if items:
+            pages = _owner_cards(title, label, items, private=True)
+            excel = _workbook({owner: items}, owner_names, private=True)
+            profiles = sorted({item.pid for item in items}, key=int)
+        else:
+            pages, excel = _status_copy(title, label, [names.get(pid, roster[pid]["name"]) for pid in profiles])
+        result[owner] = pages, excel, profiles
+    return result
+
+
+def prepare(text, *, title, roster, names, directory, profiles):
     """Group proven directory mappings and keep the model's prose below the data."""
+    profiles = [pid for pid in profiles if stores.monitored(directory, str(pid))]
     findings, notes, aliases, allowed = _findings(text, roster, names, profiles)
+    affected = {item.pid for item in findings if item.pid is not None and _has_alert(item)}
     details, appendix = _note_layout(notes, findings, aliases, allowed)
     summary = _overview(findings)
     groups, owner_names = {}, {None: stores.UNMAPPED}
@@ -548,25 +602,19 @@ def prepare(text, *, title, roster, names, directory, profiles, flagged):
     if None in groups:
         groups[None] = groups.pop(None)
 
-    values, labels, scopes, operator_copies = [], [], [], {}
-    flagged = {str(pid) for pid in (flagged or ())}
+    values, labels, scopes = [], [], []
     for owner, items in groups.items():
         items = [item for group in _by_store(items) for item in group]
         label = owner_names.setdefault(owner, "运营姓名未设置")
-        mentioned = list(dict.fromkeys(item.pid for item in items
-                                       if item.pid in flagged and not _OPPORTUNITY.search(item.compact[2])))
+        mentioned = list(dict.fromkeys(item.pid for item in items if item.pid is not None and _has_alert(item)))
         spoken = (owner, mentioned) if owner and mentioned else (None, [])
         pages = _owner_cards(title, label, items, details=details,
                              reserve=cards.MENTION_RESERVE if mentioned and owner else 0)
         values.extend(pages)
         labels.extend(_page_labels(label, pages))
         scopes.extend([spoken, *[(None, []) for _ in pages[1:]]])
-        private = [item for item in items if item.pid in flagged]
-        if owner and private:
-            private_pages = _owner_cards(title, label, private, private=True)
-            affected = list(dict.fromkeys(item.pid for item in private))
-            operator_copies[owner] = private_pages, _workbook({owner: private}, owner_names, private=True), affected
-
+    if not values and allowed:
+        summary = ["本次复盘未列出可展示的异常活动。"]
     if summary:
         values.append(shell(f"{title} · 复盘概览",
                             [markdown(md_safe(line, 700)) for line in summary], "orange"))
@@ -574,4 +622,5 @@ def prepare(text, *, title, roster, names, directory, profiles, flagged):
         scopes.append((None, []))
 
     source = _workbook(groups, owner_names, summary=summary, details=details, appendix=appendix)
-    return Review(values, labels, scopes, source, operator_copies)
+    operator_copies = _private_copies(title, roster, names, directory, allowed, groups, owner_names)
+    return Review(values, labels, scopes, source, operator_copies, sorted(affected, key=int))

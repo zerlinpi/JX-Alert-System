@@ -1,5 +1,5 @@
 from jx_alert.notifications.cards import card_fits, plain_text
-from jx_alert.reports import cards, review, workbook
+from jx_alert.reports import cards, review, review_paging, workbook
 from jx_alert.sparkx import stores
 
 from lane_fakes import ROSTER
@@ -9,11 +9,11 @@ WUU = {"open_id": "ou_wu", "name": "吴学钦"}
 GAO = {"open_id": "ou_gao", "name": "高爽"}
 
 
-def render(text, mappings, *, roster=ROSTER, flagged=("101", "102", "103", "105")):
-    directory = {"profiles": {pid: {"monitored": True, "operators": members}
+def render(text, mappings, *, roster=ROSTER, profiles=None, disabled=()):
+    directory = {"profiles": {pid: {"monitored": pid not in disabled, "operators": members}
                               for pid, members in mappings.items()}}
     return review.prepare(text, title="广告异常复盘", roster=roster, names=stores.display_names(roster),
-                          directory=directory, profiles=list(roster), flagged=list(flagged))
+                          directory=directory, profiles=list(roster) if profiles is None else profiles)
 
 
 def test_owner_order_compact_data_and_footer_preserve_review_details():
@@ -106,7 +106,7 @@ def test_review_groups_notes_by_operator_and_store_without_repeating_suggestions
 **活动建议**
 - Campx：自动:低重复降价到 0.49。""",
                    {"102": [GAO], "103": [GAO], "101": [AREA], "107": [AREA]},
-                   roster=roster, flagged=("101", "102", "103", "107"))
+                   roster=roster)
 
     first_grid = value.cards[0]["body"]["elements"][1]
     assert [row["c1"] for row in first_grid["rows"]] == ["广泛:词组", "自动:低", "精确广告"]
@@ -180,8 +180,7 @@ def test_ambiguous_or_conflicting_store_ids_never_assign_a_guessed_operator():
 | 其他店 | 103 | 明确活动 | ACOS 上升 | 80% |
 | 同名店 | 102 | 非异常机会 | 低花费高转化 | 10 单 |
 说明放在最后。""", {"101": [AREA, WUU], "102": [GAO],
-                     "103": [{"open_id": "ou_without_name", "name": ""}]}, roster=roster,
-                   flagged=("101", "103"))
+                     "103": [{"open_id": "ou_without_name", "name": ""}]}, roster=roster)
 
     assert value.labels == ["Stephen", "吴学钦", "运营姓名未设置", "高爽", "未映射运营"]
     assert all("共同负责活动" in plain_text(card) for card in value.cards[:2])
@@ -190,9 +189,45 @@ def test_ambiguous_or_conflicting_store_ids_never_assign_a_guessed_operator():
     private_cards, private_excel, _ = value.operator_copies["ou_stephen"]
     assert "其他店订单" not in plain_text(private_cards[0]) + private_excel
     assert "ou_without_name" not in plain_text(value.cards[2])
-    assert "ou_gao" not in value.operator_copies
+    assert "非异常机会" in plain_text(value.operator_copies["ou_gao"][0][0])
     assert "未确认店铺" in plain_text(value.cards[-1]) and "店铺资料冲突" in plain_text(value.cards[-1])
     assert "说明放在最后" not in plain_text(value.operator_copies["ou_without_name"][0][-1])
+
+
+def test_operator_without_findings_receives_only_their_live_monitored_store_scope():
+    value = render("""| 店铺 | 广告活动 | 异常 | 当日花费 |
+| --- | --- | --- | --- |
+| Campx | 只发给店铺运营的活动 | 无转化 | $20 |""",
+                   {"102": [GAO], "103": [WUU], "105": [WUU], "106": [AREA], "201": [AREA]},
+                   profiles=["102", "103", "105", "106"], disabled=["106"])
+    assert value.affected_profiles == ["102"]
+    assert set(value.operator_copies) == {"ou_gao", "ou_wu"}
+    detailed_cards, detailed_excel, detailed_ids = value.operator_copies["ou_gao"]
+    assert detailed_ids == ["102"]
+    assert "只发给店铺运营的活动" in plain_text(detailed_cards[0]) and "FITFIZZ" not in detailed_excel
+    pages, excel, ids = value.operator_copies["ou_wu"]
+    assert ids == ["103", "105"]
+    combined, = review_paging.combine(pages)
+    panel, = combined["body"]["elements"]
+    assert panel["tag"] == "collapsible_panel" and panel["expanded"] is False
+    body = "".join(p["content"] for p in panel["elements"])
+    for content in (body, excel):
+        assert "FITFIZZ、昌泉" in content and "本次复盘未列出" in content
+        assert all(word not in content for word in ("Campx", "私发", "只发", "OCTORA", "川页", "正常"))
+
+
+def test_active_store_does_not_inherit_an_ambiguous_row_when_same_name_store_is_disabled():
+    roster = {
+        "101": {"name": "同名店", "country": "US"},
+        "102": {"name": "同名店", "country": "US"},
+    }
+    value = render("""| 店铺 | 广告活动 | 异常 |
+| --- | --- | --- |
+| 同名店 | 归属不确定 | 无转化 |""",
+                   {"101": [AREA], "102": [GAO]}, roster=roster, disabled=["102"])
+    assert not value.affected_profiles and set(value.operator_copies) == {"ou_stephen"}
+    personal, excel, ids = value.operator_copies["ou_stephen"]
+    assert ids == ["101"] and "归属不确定" not in plain_text(personal[0]) + excel
 
 
 def test_overview_counts_the_same_activity_once_and_compares_only_paired_observations():

@@ -83,8 +83,11 @@
   finding when the impression count is explicitly zero.
   Keep all matched store notes and activity evidence and actions in the review.
   Split long notes into ordered, collapsed continuation cards at the message limit.
-  Operators receive only their mapped
-  affected stores in private, including their scoped Excel. Optional group reminders
+  All eligible mapped operators receive private review copies with their scoped Excel.
+  Use authorized monitored shops for this audience. For operators without findings,
+  list only their own stores and state that the review did not list anomalous activity.
+  Limit each complete Feishu review card to five Markdown table blocks across panels.
+  Optional group reminders
   carry neither review data nor Excel, including test sends. Keep the review and
   each destination independently switchable. Unmapped stores stay in the full
   review. Recheck every operator's current mapping before sending. Never route to

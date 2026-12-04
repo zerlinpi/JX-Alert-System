@@ -35,9 +35,18 @@ class FeishuRejected(FeishuAppError):
     https://open.feishu.cn/document/server-docs/im-v1/message/create (错误码)
     """
 
-    def __init__(self, message, code):
+    def __init__(self, message, code, *, subcode=None):
         super().__init__(message)
         self.code = code
+        self.subcode = subcode
+
+
+def _card_subcode(data):
+    """Extract Feishu's documented nested card code without retaining error text."""
+    if data["code"] != 230099 or not isinstance(message := data.get("msg"), str):
+        return None
+    found = re.search(r"\bext=ErrCode:\s*([1-9][0-9]{3,7})\s*;", message[:512])
+    return int(found[1]) if found else None
 
 
 class FeishuUploadRejected(FeishuRejected):
@@ -154,7 +163,7 @@ class FeishuAppClient:
                 message = f"Feishu app HTTP request rejected: HTTP {response.status_code}, code={code}"
                 # A 4xx answer with an error code is a definite refusal; a 5xx answer may not be.
                 if 400 <= response.status_code < 500 and code != 0:
-                    raise FeishuRejected(message, code)
+                    raise FeishuRejected(message, code, subcode=_card_subcode(data))
                 raise FeishuAppError(message)
         return data
 
@@ -377,7 +386,8 @@ class FeishuAppClient:
                 token = self._get_token(rejected_token=token)
                 continue
             if data["code"] != 0:
-                raise FeishuRejected(f"Feishu app message rejected: code={data['code']}", data["code"])
+                raise FeishuRejected(f"Feishu app message rejected: code={data['code']}", data["code"],
+                                     subcode=_card_subcode(data))
             result = data.get("data")
             message_id = result.get("message_id") if isinstance(result, dict) else None
             if not isinstance(message_id, str) or not re.fullmatch(r"om_[A-Za-z0-9_-]{1,197}", message_id):

@@ -260,6 +260,59 @@ def test_optional_private_operator_copies_hold_only_their_stores(settings, sessi
         assert "SP-Auto" in exported and "SP-Exact" not in exported
 
 
+def test_every_verified_operator_gets_own_review_independently_of_model_flags(settings, session_factory, routing):
+    verified = routing["groups"]["reports"]["verified_member_open_ids"]
+    verified.extend(["ou_op3", "ou_op4", "ou_op5"])
+    write_private(settings_path(settings), routing)
+    map_operators(settings, {"101": ("ou_op1", "皮泽霖"), "102": ("ou_op2", "高爽"),
+                             "103": ("ou_op3", "同事甲"), "104": ("ou_op4", "已停用同事"),
+                             "999": ("ou_op5", "无授权同事"), "201": ("ou_outside", "已离群同事")})
+    directory = stores.load(settings)
+    stores.save(settings, {"104": {**directory["profiles"]["104"], "monitored": False}}, directory["revision"])
+    result = lane_result("review", stores=["101"])  # The model footer missed Campx and cannot decide recipients.
+    with session_factory() as db:
+        queued = lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner_for({"review": result}))
+        assert queued["status"] == "QUEUED"
+        messages = {row.chat_id: row for row in rows(db) if row.payload["delivery"]["role"] == "jx_review_operator"}
+        assert set(messages) == {"ou_op1", "ou_op2", "ou_op3"}
+        assert messages["ou_op2"].payload["delivery"]["profiles"] == ["102"]
+        assert "SP-Exact" in str(messages["ou_op2"].payload["card"])
+        no_finding = messages["ou_op3"]
+        assert no_finding.payload["delivery"]["profiles"] == ["103"]
+        card = str(no_finding.payload["card"])
+        assert "FITFIZZ" in card and "SP-Auto" not in card and "SP-Exact" not in card
+        workbooks = {row.chat_id: row for row in rows(db, excel=True)}
+        own_workbook = excel_strings(settings, workbooks["ou_op3"])
+        assert "FITFIZZ" in own_workbook and "SP-Exact" not in own_workbook
+        group = next(row for row in rows(db) if row.chat_id == GROUP_CHAT)
+        assert group.payload["delivery"]["mentions"] == {"ou_op1": ["101"], "ou_op2": ["102"]}
+        receipt = db.scalar(select(SyncJob).where(SyncJob.job_type == "jx_review"))
+        assert receipt.metadata_json["operator_copies"] == 3
+
+
+def test_group_only_review_records_no_findings_without_queuing_empty_notice(settings, session_factory):
+    enable(settings, review={"to_lead": False, "to_operators": False, "to_group": True})
+    result = lane_result("review", content="本次复盘未列出异常活动。", stores=[])
+    with session_factory() as db:
+        queued = lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner_for({"review": result}))
+        assert queued == {"status": "NO_FINDINGS", "outbox_ids": []}
+        assert not rows(db)
+        receipt = db.scalar(select(SyncJob).where(SyncJob.job_type == "jx_review"))
+        assert receipt.status == "SUCCEEDED" and receipt.metadata_json["reason"] == "NO_FINDINGS"
+
+
+def test_operator_only_review_with_no_verified_recipients_can_retry(settings, session_factory):
+    enable(settings, review={"to_lead": False, "to_operators": True, "to_group": False})
+    map_operators(settings, {"101": ("ou_outside", "已离群同事")})
+    with session_factory() as db:
+        assert lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner_for())["status"] == "NO_RECIPIENT"
+        receipt = db.scalar(select(SyncJob).where(SyncJob.job_type == "jx_review"))
+        assert receipt.status == "SKIPPED" and receipt.metadata_json["reason"] == "NO_RECIPIENT"
+        map_operators(settings, {"101": ("ou_op1", "皮泽霖")})
+        assert lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner_for())["status"] == "QUEUED"
+        assert [row.chat_id for row in rows(db)] == ["ou_op1"]
+
+
 def test_review_preview_and_excel_show_one_marketplace_day_and_its_baseline(settings, session_factory):
     with session_factory() as db:
         values, info = lanes.preview(settings, "review", now=SEND, db=db, runner=runner_for())

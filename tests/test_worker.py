@@ -162,15 +162,22 @@ def test_failure_after_the_fence_is_never_resent(settings, session_factory, at_s
     assert run(settings, session_factory, client)["claimed"] == 0 and client.sent == []
 
 
-def test_a_definite_feishu_refusal_is_recorded_with_its_reason_and_never_resent(settings, session_factory, at_send):
+@pytest.mark.parametrize(("code", "subcode", "diagnostic"), [
+    (230013, None, "可用范围"),
+    (230099, 11310, "subcode=11310：飞书未能生成卡片"),
+])
+def test_a_definite_feishu_refusal_is_recorded_with_its_reason_and_never_resent(
+    settings, session_factory, at_send, code, subcode, diagnostic,
+):
     from jx_alert.notifications.feishu_app import FeishuRejected
 
     row_id = queue_daily(settings, session_factory)
-    refusal = FeishuRejected("Feishu app HTTP request rejected: HTTP 400, code=230013", 230013)
+    refusal = FeishuRejected("Feishu app HTTP request rejected: vendor-private-detail", code, subcode=subcode)
     result = run(settings, session_factory, FakeClient(fail_after_fence=refusal))
     refused = row(session_factory, row_id)
     assert refused.status == "REJECTED" and result["failed"] == 4 and result["unknown"] == 0  # cards and Excel
-    assert "飞书拒绝，未送达（code=230013" in refused.last_error and "可用范围" in refused.last_error
+    assert f"飞书拒绝，未送达（code={code}" in refused.last_error and diagnostic in refused.last_error
+    assert "vendor-private-detail" not in refused.last_error
     client = FakeClient()
     assert run(settings, session_factory, client)["claimed"] == 0 and client.sent == []
 

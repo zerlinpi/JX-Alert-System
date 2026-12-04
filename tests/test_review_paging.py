@@ -157,3 +157,15 @@ def test_non_review_cards_and_incomplete_continuations_are_left_unchanged():
 
     lone_note = shell(TITLE, [markdown("**运维甲**"), markdown("**复盘说明**"), markdown("其他内容")])
     assert combine([lone_note]) == [lone_note]
+
+
+def test_lead_review_splits_six_rich_text_tables_even_when_bytes_fit():
+    values = [_card(f"运营{i}", f"店{i}", 1) for i in range(6)]
+
+    first, second = combine(values)
+
+    assert [len(card["body"]["elements"]) for card in (first, second)] == [5, 1]
+    assert all(card_fits(card) for card in (first, second))
+    panels = first["body"]["elements"] + second["body"]["elements"]
+    assert [panel["header"]["title"]["content"] for panel in panels] == [f"运营{i}" for i in range(6)]
+    assert all(not panel["expanded"] for panel in panels)

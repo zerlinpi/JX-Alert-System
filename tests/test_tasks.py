@@ -121,6 +121,7 @@ def test_review_pins_one_closed_day_and_prior_seven_across_months_and_custom_pro
     assert "自定义说明如仍写两段七日对比，日期和计算以本固定口径为准" in message
     assert "七日合计 ÷ 7" in message and "不对日比率求平均" in message
     assert "未充分归因的零订单" in message
+    assert "只输出「JX_STORES: 无」" in message
 
 
 def _review_query(first, last, *, entity="campaign"):
@@ -164,12 +165,40 @@ def test_review_run_accepts_only_the_fixed_comparison_periods(monkeypatch, setti
                               directory=stores.load(settings), client_factory=lambda s: client)
 
     if not accepted:
-        with pytest.raises(ValueError, match="no verified campaign observations"):
+        with pytest.raises(tasks.ReviewOutputError) as failure:
             review()
+        assert failure.value.code == "REVIEW_PERIOD_EVIDENCE_MISSING"
         return
     result = review()
     assert result["report_date"] == "2026-11-22" and result["window"] == ["2026-11-22", "2026-11-22"]
     assert result["previous_window"] == ["2026-11-15", "2026-11-21"]
+
+
+@pytest.mark.parametrize(("answer", "full_comparison", "failure_code"), [
+    ("JX_STORES: 无", True, None),
+    ("JX_STORES: 999", True, "REVIEW_EMPTY_OUTPUT"),
+    ("JX_STORES: 无", False, "REVIEW_PERIOD_EVIDENCE_MISSING"),
+])
+def test_valid_empty_review_is_completed_only_with_the_explicit_marker_and_evidence(
+    monkeypatch, settings, answer, full_comparison, failure_code,
+):
+    install(monkeypatch, FakeSparkX(rows={"campaign": ROWS}), agent)
+    calls = [("get_ads_perf", _review_query("2026-11-22", "2026-11-22"))]
+    if full_comparison:
+        calls.append(("get_ads_perf", _review_query("2026-11-15", "2026-11-21")))
+    client = ScriptedDeepSeek([reply(calls=calls), reply(answer)])
+
+    def review():
+        return tasks.run_lane(settings, "review", lane_settings.DEFAULTS["review"], now=SEND,
+                              directory=stores.load(settings), client_factory=lambda s: client)
+
+    if failure_code:
+        with pytest.raises(tasks.ReviewOutputError) as failure:
+            review()
+        assert failure.value.code == failure_code
+    else:
+        result = review()
+        assert result["content"] == "" and result["stores"] == []
 
 
 def test_sparkx_data_and_skills_rank_above_the_jx_task_text():

@@ -37,6 +37,7 @@ REJECTIONS = {
     230002: "机器人不在该群", 230013: "接收人不在飞书应用的可用范围内（或已离职），请在开发者后台把此人加入应用可用范围",
     230018: "群设置不允许机器人发言", 230020: "触发飞书频率限制", 230025: "消息内容超出飞书长度限制",
     230029: "接收人已离职", 230035: "没有发送权限（群禁言或机器人被屏蔽）", 230053: "接收人已设置不接收机器人消息",
+    230099: "飞书未能生成卡片",
     232009: "群已解散",
 }
 # Feishu's refusals of a file upload (im/v1/files, 错误码 and 通用错误码): nothing was sent.
@@ -309,7 +310,8 @@ def process_outbox_batch(batch_size=5, max_attempts=8, outbox_ids=None, *, quest
                 error = (f"飞书拒绝接收 Excel 文件，未发送（code={exc.code}"
                          + (f"：{UPLOAD_REJECTIONS[exc.code]}）" if exc.code in UPLOAD_REJECTIONS else "）"))
             elif status == "REJECTED" and isinstance(exc, FeishuRejected):
-                error = (f"飞书拒绝，未送达（code={exc.code}"
+                subcode = f", subcode={exc.subcode}" if exc.subcode is not None else ""
+                error = (f"飞书拒绝，未送达（code={exc.code}{subcode}"
                          + (f"：{REJECTIONS[exc.code]}）" if exc.code in REJECTIONS else "）"))
             delivered_at = None
             logger.warning("Feishu outbox id=%s status=%s (%s)", job["id"], status, type(exc).__name__)

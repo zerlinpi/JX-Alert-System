@@ -319,6 +319,8 @@ def _failure(exc):
         return {"error": exc.code, "message": exc.message}
     if isinstance(exc, DeepSeekError):
         return {"error": "DEEPSEEK_FAILED", "message": str(exc)[:200]}
+    if isinstance(exc, tasks.ReviewOutputError):
+        return {"error": exc.code, "message": str(exc)}
     return {"error": "AGENT_OUTPUT_INVALID", "message": "DeepSeek 的输出不符合约定格式，稍后重试。"}
 
 
@@ -368,7 +370,7 @@ def _names(result):
 
 def _review_layout(result, directory, names, title):
     return review.prepare(result["content"], title=title, roster=result["roster"], names=names,
-                          directory=directory, profiles=result["profiles"], flagged=result["stores"])
+                          directory=directory, profiles=result["profiles"])
 
 
 def _review_notice():
@@ -386,12 +388,19 @@ def _queue_review(db, settings, result, directory, routes, plans, config, now, l
         for delivery in full:
             ids += _queue_message(db, "review", day, delivery, full_cards, archive_copy, now, extra)
     if config["to_operators"]:
-        for delivery in recipients.operator_deliveries(settings, routes, directory, "review", set(result["stores"]),
-                                                        exclude={plan["receive_id"] for plan in full}):
+        covered = {pid for pid in result["profiles"] if pid in result["roster"]
+                   and directory_module.monitored(directory, pid)}
+        lead_ids = {plan["receive_id"] for plan in full} if full_cards else set()
+        for delivery in recipients.operator_deliveries(settings, routes, directory, "review", covered,
+                                                        exclude=lead_ids):
             uid = delivery["receive_id"]
             if uid not in layout.operator_copies:
                 continue
             values, text, profiles = layout.operator_copies[uid]
+            if not values or not profiles or not set(profiles) <= set(delivery["profiles"]):
+                # An unverified report scope must never leave the outbox.
+                _LOG.warning("Skipping review copy with inconsistent operator profile scope")
+                continue
             delivery = {**delivery, "profiles": profiles}
             own = save_book(settings, "review", lambda: report_book("review", result, text, now, title=title),
                             now, who=delivery["name"])
@@ -402,7 +411,7 @@ def _queue_review(db, settings, result, directory, routes, plans, config, now, l
                 affected = {pid for page_uid, page_profiles in layout.scopes if page_uid == uid for pid in page_profiles}
                 operators[uid] = sorted(affected, key=int)
                 ids += queued
-    if layout.cards and result["stores"]:
+    if layout.affected_profiles:
         for delivery in plans:
             if delivery["role"] != recipients.role("review", "group"):
                 continue
@@ -426,6 +435,13 @@ def _gate(settings, config, now):
     if not deepseek_ready(settings):
         return "DEEPSEEK_NOT_CONFIGURED"
     return None
+
+
+def _skip_morning_no_recipient(db, lane, now, day, jobs):
+    if not any(job.status == "SKIPPED" for job in jobs):
+        _receipt(db, lane, "SKIPPED", now, day=day, reason="NO_RECIPIENT",
+                 message="当前通知选项没有可核验的飞书接收人。")
+    return {"status": "NO_RECIPIENT"}
 
 
 def queue_morning_lane(db, settings, lane, *, now, runner=None):
@@ -453,10 +469,12 @@ def queue_morning_lane(db, settings, lane, *, now, runner=None):
     routing_data = recipients.routing(settings)
     plans = _morning_plan(settings, routing_data, lane, config)
     directory = directory_module.load(settings)
-    if not plans and not (lane == "review" and config["to_operators"]):
-        if not any(job.status == "SKIPPED" for job in jobs):
-            _receipt(db, lane, "SKIPPED", now, day=day, reason="NO_RECIPIENT")
-        return {"status": "NO_RECIPIENT"}
+    if not plans:
+        if lane != "review" or not config["to_operators"]:
+            return _skip_morning_no_recipient(db, lane, now, day, jobs)
+        mapped = [pid for pid in directory["profiles"] if directory_module.monitored(directory, pid)]
+        if not recipients.operator_deliveries(settings, routing_data, directory, lane, mapped):
+            return _skip_morning_no_recipient(db, lane, now, day, jobs)
     try:
         result = _run(settings, lane, config, now=now, directory=directory, db=db, runner=runner)
     except (SparkXError, DeepSeekError, ValueError) as exc:
@@ -473,6 +491,8 @@ def queue_morning_lane(db, settings, lane, *, now, runner=None):
         values = review_paging.combine(layout.cards)
         ids, files, scoped = _queue_review(db, settings, result, directory, routing_data, plans, config, now,
                                            layout, values, extra)
+        if not ids and (layout.affected_profiles or not plans):
+            return _skip_morning_no_recipient(db, lane, now, day, jobs)
     else:
         content = result["content"]
         values = cards.report_cards(title, content, color=color)
@@ -486,12 +506,18 @@ def queue_morning_lane(db, settings, lane, *, now, runner=None):
         for delivery in plans:
             ids += _queue_message(db, lane, day, delivery, _for(delivery, lane, values, lead_values), attachment, now, extra)
     db.flush()
-    comparison = {"previous_window": result["previous_window"]} if lane == "review" else {}
-    _receipt(db, lane, "SUCCEEDED", now, day=day, outbox_ids=ids, cards=len(values), stores=result["stores"],
+    affected = result["stores"]
+    comparison = {}
+    if lane == "review":
+        affected = layout.affected_profiles
+        comparison["previous_window"] = result["previous_window"]
+        if not ids:
+            comparison.update(reason="NO_FINDINGS", message="本次复盘未列出可通知的异常活动。")
+    _receipt(db, lane, "SUCCEEDED", now, day=day, outbox_ids=ids, cards=len(values), stores=affected,
              report_date=result["report_date"], window=result["window"], operator_copies=scoped, files=files,
              **comparison,
              store_count=len(result["profiles"]), **_summary(result))
-    return {"status": "QUEUED", "outbox_ids": ids}
+    return {"status": "NO_FINDINGS" if lane == "review" and not ids else "QUEUED", "outbox_ids": ids}
 
 
 # ---------------------------------------------------------------- hourly lane
@@ -645,13 +671,13 @@ def preview(settings, lane, *, now, db, runner=None, config=None):
         values, content = layout.cards, layout.workbook_text
         responsible = None
         comparison = {"previous_window": result["previous_window"], "review_pages": layout.labels}
-        affected = {pid for _, profiles in layout.scopes for pid in profiles}
+        affected = set(layout.affected_profiles)
     else:
         values = cards.report_cards(title, content, color=color)
         responsible = recipients.responsible(directory, affected, names)
         comparison = {}
     return values, {**info, "report_date": result["report_date"], "window": result["window"], **comparison,
-                    "stores": len(result["stores"]),
+                    "stores": len(affected),
                     "audience": _audience(settings, directory, affected, names),
                     "workbook": report_book(lane, result, content, now, title=title,
                                             responsible=responsible)}

@@ -28,6 +28,15 @@ LIMITS = {"daily": {"calls": 40, "rounds": 30, "tokens": 64000, "timeout": 1500}
           "hourly": {"calls": 24, "rounds": 20, "tokens": 48000, "timeout": 900}}
 REQUEST_MINIMUM_TIMEOUT = 180
 _STORES_LINE = re.compile(r"^\s*JX_STORES\s*[:：]\s*(.*)$", re.MULTILINE)
+_EMPTY_REVIEW = re.compile(r"JX_STORES\s*[:：]\s*无")
+
+
+class ReviewOutputError(ValueError):
+    """A safe, specific failure reason for a review rejected before delivery."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
 
 DEFAULT_PROMPTS = {
     "daily": """请按下面的口径和结构写日报。
@@ -131,6 +140,7 @@ _REVIEW_LAYOUT_RULES = (
     "「- 店铺准确简称：说明」，每店一至三句，写具体活动、本期和基准数字，以及可核查的原因；"
     "把数据事实和待核查的判断分开，单项指标或产品历史不能直接证明原因。"
     "活动动作写在表格建议列，保留具体出价或预算，但不要重复另列；放量机会不写进异常说明。"
+    "比较数据齐全且没有可列出的异常或机会明细时，只输出「JX_STORES: 无」。"
 )
 
 
@@ -391,12 +401,16 @@ def run_lane(settings, lane, config, *, now, directory, alerted=frozenset(), on_
     text, stores = split_stores(summary["content"], monitored)
     dates = report_dates(now)
     if lane == "review" and not _review_periods_observed(summary, dates):
-        raise ValueError("review has no verified campaign observations for the report day and its preceding seven days")
+        raise ReviewOutputError("REVIEW_PERIOD_EVIDENCE_MISSING", "缺少可核验的统计日或前 7 日广告活动数据，未生成复盘。")
     stopped = []
     if lane == "daily" and text:
         text, stopped = settle_daily(text, summary, monitored=monitored, roster=context["roster"], dates=dates)
     if not text:
-        raise ValueError("empty report")
+        if lane == "review":
+            if not _EMPTY_REVIEW.fullmatch((summary.get("content") or "").strip()):
+                raise ReviewOutputError("REVIEW_EMPTY_OUTPUT", "复盘正文为空，模型也未按约定返回没有明细的标记。")
+        else:
+            raise ValueError("empty report")
     if stores is None:
         stores = affected_stores(client, text, context["roster"], monitored, lane=lane)
     # A store that stopped spending is flagged too: its operator is named (and @-mentioned) once, that day.
