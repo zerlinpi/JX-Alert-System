@@ -16,7 +16,6 @@ from jx_alert.notifications.cards import MAX_MENTION_LINE_BYTES, card_fits, mark
 
 # Room for the send-time line "对应运营：<at id=…></at>（店铺） …" (see notifications.cards).
 MENTION_RESERVE = 2048
-MAX_CARDS = 4
 # Feishu shows up to 50 columns; the daily store table has 15 since the owner's lead metrics (Nov 26 2026).
 MAX_COLUMNS = 16
 MAX_ROWS = 60
@@ -48,7 +47,7 @@ def _line(line):
     text = _LINK.sub(r"\1", line.rstrip())
     heading = re.match(r"^\s*#{1,6}\s+(.*)$", text)
     if heading:
-        inner = md_safe(heading.group(1).replace("**", ""), 1500)
+        inner = md_safe(heading.group(1).replace("**", ""), len(text))
         return f"**{inner}**"
     quote = re.match(r"^\s*>\s?(.*)$", text)
     if quote:
@@ -56,7 +55,7 @@ def _line(line):
     bullet = re.match(r"^(\s*)[*+]\s+(.*)$", text)
     if bullet:
         text = f"{bullet.group(1)}- {bullet.group(2)}"
-    safe = md_safe(text, 1500)
+    safe = md_safe(text, len(text))
     # md_safe turned "**" into full-width stars; restore balanced pairs as bold.
     if safe.count(_BOLD) % 2 == 0:
         safe = safe.replace(_BOLD, "**")
@@ -95,19 +94,13 @@ def markdown_elements(text):
                 cells = (cells + ["—"] * len(written))[:len(written)]
                 rows.append([cells[position] for position in order])
                 index += 1
-            if len(rows) > MAX_ROWS:
-                hidden = len(rows) - MAX_ROWS
-                rows = rows[:MAX_ROWS]
-                elements.append(table(headers, rows))
-                elements.append(markdown(f"另有 {hidden} 行未展开。"))
-            elif rows:
-                elements.append(table(headers, rows))
+            elements.extend(table(headers, rows[start:start + MAX_ROWS]) for start in range(0, len(rows), MAX_ROWS))
             continue
         if not fenced and _RULE.match(raw):
             flush()
             elements.append({"tag": "hr"})
         elif stripped:
-            paragraph.append(_line(raw) if not fenced else md_safe(raw, 1500))
+            paragraph.append(_line(raw) if not fenced else md_safe(raw, len(raw)))
         else:
             flush()
         index += 1
@@ -115,30 +108,78 @@ def markdown_elements(text):
     return elements
 
 
-def split_cards(title, elements, *, color="blue", reserve=MENTION_RESERVE, max_cards=MAX_CARDS):
-    """As few cards as fit Feishu's size and five-table limits; titles get (1/n) when split."""
+def _split_markdown(content):
+    """Use conservative chunks that fit in a card even when every character has four UTF-8 bytes."""
+    limit = 2500
+    while len(content) > limit:
+        split = max(content.rfind(mark, limit // 2, limit) for mark in "\n。！？； ")
+        split = split + 1 if split >= 0 else limit
+        yield markdown(content[:split])
+        content = content[split:]
+    if content:
+        yield markdown(content)
+
+
+def _fit_element(element, fits):
+    if fits([element]):
+        yield element
+        return
+    if element["tag"] == "markdown":
+        yield from _split_markdown(element["content"])
+    elif element["tag"] == "table":
+        rows = element["rows"]
+        if len(rows) > 1:
+            cut = len(rows) // 2
+            for part in (rows[:cut], rows[cut:]):
+                yield from _fit_element(
+                    {**element, "rows": part, "page_size": min(element["page_size"], len(part))}, fits)
+        elif rows:
+            # A single wide row can exceed the wire budget on its own. Keep its
+            # values together as text, with labels and safely escaped cells.
+            lines = []
+            for column in element["columns"]:
+                label = column["display_name"]
+                value = rows[0].get(column["name"], "—")
+                lines.append(f"{md_safe(label, len(label))}：{md_safe(value, len(value))}")
+            yield from _split_markdown("\n".join(lines))
+
+
+def split_cards(title, elements, *, color="blue", reserve=MENTION_RESERVE, max_cards=None):
+    """Paginate complete elements within the wire budget, including page numbering."""
+    def fits(items, headroom):
+        return card_fits(shell(f"{title}（99999/99999）", items, color), headroom)
+
+    # Reserve mentions on a possibly oversized first element as well as in
+    # the assembled first card. Remaining elements can use the full budget.
+    ready = (part for index, element in enumerate(elements)
+             for part in _fit_element(element, lambda items: fits(items, reserve if index == 0 else 0)))
     groups, current = [], []
-    for element in elements:
-        candidate = current + [element]
-        if current and not card_fits(shell(title, candidate, color), reserve if not groups else 0):
+    for element in ready:
+        candidate = [*current, element]
+        if current and not fits(candidate, reserve if not groups else 0):
             groups.append(current)
             current = [element]
         else:
             current = candidate
     if current:
         groups.append(current)
-    groups = [group for group in groups if group][:max_cards]
+    if max_cards and len(groups) > max_cards:
+        groups = groups[:max_cards]
+        last = groups[-1]
+        notice = markdown("回答只展示了一部分。缩小查询范围后可查看余下内容。")
+        while last and not fits([*last, notice], reserve if max_cards == 1 else 0):
+            last.pop()
+        last.append(notice)
     if len(groups) == 1:
         return [shell(title, groups[0], color)]
     return [shell(f"{title}（{index}/{len(groups)}）", group, color) for index, group in enumerate(groups, 1)]
 
 
-def report_cards(title, text, *, color="blue", reserve=MENTION_RESERVE):
+def report_cards(title, text, *, color="blue", reserve=MENTION_RESERVE, max_cards=None):
     """The report itself: no footer about where the data came from or how it was written (owner, Nov 2026)."""
     elements = markdown_elements(text)
-    cards = [card for index, card in enumerate(split_cards(title, elements, color=color, reserve=reserve))
-             if card_fits(card, reserve if index == 0 else 0)]
-    return cards or [shell(title, [markdown("内容过长，无法在飞书卡片中展示，请在管理台预览查看。")], color)]
+    values = split_cards(title, elements, color=color, reserve=reserve, max_cards=max_cards)
+    return values or [shell(title, [markdown("本次没有可展示的内容。")], color)]
 
 
 # ---------------------------------------------------------------- hourly monitor
@@ -201,10 +242,11 @@ def hourly_card(findings, *, day, time, names, operators, scoped=False, cap=10):
     value = shell(hourly_title(day, time), elements, color)
     if card_fits(value, MENTION_RESERVE):
         return value
-    if cap > 2:
+    if cap > 1:
         return hourly_card(findings, day=day, time=time, names=names, operators=operators, scoped=scoped,
                            cap=cap // 2)
-    return None
+    # Preserve the alert summary and let the caller attach the detailed workbook.
+    return shell(hourly_title(day, time), elements[:1], color)
 
 
 # ---------------------------------------------------------------- the responsible operators

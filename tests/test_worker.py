@@ -162,24 +162,73 @@ def test_failure_after_the_fence_is_never_resent(settings, session_factory, at_s
     assert run(settings, session_factory, client)["claimed"] == 0 and client.sent == []
 
 
-@pytest.mark.parametrize(("code", "subcode", "diagnostic"), [
-    (230013, None, "可用范围"),
-    (230099, 11310, "subcode=11310：飞书未能生成卡片"),
-])
-def test_a_definite_feishu_refusal_is_recorded_with_its_reason_and_never_resent(
-    settings, session_factory, at_send, code, subcode, diagnostic,
-):
+def test_a_permission_refusal_is_recorded_and_never_resent(settings, session_factory, at_send):
     from jx_alert.notifications.feishu_app import FeishuRejected
 
     row_id = queue_daily(settings, session_factory)
-    refusal = FeishuRejected("Feishu app HTTP request rejected: vendor-private-detail", code, subcode=subcode)
+    refusal = FeishuRejected("Feishu app HTTP request rejected: vendor-private-detail", 230013)
     result = run(settings, session_factory, FakeClient(fail_after_fence=refusal))
     refused = row(session_factory, row_id)
     assert refused.status == "REJECTED" and result["failed"] == 4 and result["unknown"] == 0  # cards and Excel
-    assert f"飞书拒绝，未送达（code={code}" in refused.last_error and diagnostic in refused.last_error
+    assert "飞书拒绝，未送达（code=230013" in refused.last_error and "可用范围" in refused.last_error
     assert "vendor-private-detail" not in refused.last_error
     client = FakeClient()
     assert run(settings, session_factory, client)["claimed"] == 0 and client.sent == []
+
+
+@pytest.mark.parametrize("switch_off", [False, True])
+def test_definite_card_rejection_queues_one_scoped_text_fallback(settings, session_factory, at_send, switch_off):
+    from jx_alert.notifications.feishu_app import FeishuRejected
+
+    map_operators(settings, {"101": ("ou_op1", "皮泽霖"), "102": ("ou_op2", "高爽")})
+    with session_factory() as db:
+        lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner_for())
+        originals = list(db.scalars(select(NotificationOutbox).where(NotificationOutbox.chat_id == "ou_op1")))
+        original = next(item for item in originals if item.payload.get("card"))
+        original_id, original_key, delivery = original.id, original.idempotency_key, original.payload["delivery"]
+        db.commit()
+    pin_times(session_factory, SEND)
+    rejection = FeishuRejected("vendor-private-detail", 230099, subcode=11310)
+    assert run(settings, session_factory, FakeClient(rejection), outbox_ids=[original_id])["failed"] == 1
+    assert "subcode=11310：飞书未能生成卡片" in row(session_factory, original_id).last_error
+    with session_factory() as db:
+        fallback, = db.scalars(select(NotificationOutbox).where(
+            NotificationOutbox.idempotency_key.startswith(original_key + ":plain-fallback")))
+        fallback_id = fallback.id
+        assert fallback.payload["delivery"] == delivery and fallback.payload["jx_fallback_for"] == original_id
+        assert "SP-Auto" in fallback.payload["text"] and "SP-Exact" not in fallback.payload["text"]
+        assert "card" not in fallback.payload and "delivery_intent" not in fallback.payload
+    if switch_off:
+        enable(settings, review={"to_operators": False})
+    client = FakeClient()
+    run(settings, session_factory, client, outbox_ids=[original_id, fallback_id])
+    if switch_off:
+        assert client.sent == [] and row(session_factory, fallback_id).status == "SKIPPED"
+    else:
+        assert len(client.sent) == 1 and row(session_factory, fallback_id).status == "DELIVERED"
+        assert client.sent[0][1]["receive_id"] == "ou_op1" and "SP-Auto" in client.sent[0][1]["text"]
+    assert run(settings, session_factory, client, outbox_ids=[original_id, fallback_id])["claimed"] == 0
+
+
+def test_oversized_card_falls_back_before_the_first_feishu_request(settings, session_factory, at_send):
+    from jx_alert.notifications.cards import markdown, shell
+
+    original_id = queue_daily(settings, session_factory)
+    body = "完整依据。" * 1400
+    with session_factory() as db:
+        original = db.get(NotificationOutbox, original_id)
+        original.payload = {**original.payload, "card": shell("日报", [markdown(body)])}
+        db.commit()
+    client = FakeClient()
+    run(settings, session_factory, client, outbox_ids=[original_id])
+    initial = row(session_factory, original_id)
+    assert client.sent == [] and initial.status == "REJECTED" and "delivery_intent" not in initial.payload
+    with session_factory() as db:
+        fallback = db.scalar(select(NotificationOutbox).where(
+            NotificationOutbox.idempotency_key == initial.idempotency_key + ":plain-fallback"))
+        fallback_id = fallback.id
+    assert run(settings, session_factory, client, outbox_ids=[fallback_id])["sent"] == 1
+    assert client.sent[0][1]["text"] == "日报\n" + body
 
 
 def test_an_excel_copy_is_sent_only_while_its_file_is_unchanged(settings, session_factory, at_send):

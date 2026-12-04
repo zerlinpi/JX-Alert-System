@@ -210,7 +210,7 @@ def answer_cards(title, answer):
     """DeepSeek's Markdown answer as at most three reply cards (tables stay tables), with no source footer."""
     from jx_alert.reports.cards import report_cards
 
-    return report_cards(title, answer, reserve=0)[:3]
+    return report_cards(title, answer, reserve=0, max_cards=3)
 
 
 def _conversation(meta):

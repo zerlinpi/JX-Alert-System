@@ -116,6 +116,10 @@
   submitted, and never replay old or retired messages. Lanes do not run until a
   SparkX token and a DeepSeek key are saved. Test Feishu only in the explicitly
   selected group and with the owner's recipients.
+- Preflight scheduled report cards after adding the verified mentions. When a card
+  exceeds the local limit or Feishu definitively refuses its card format or size,
+  keep the original refusal and send one text copy to the same verified recipient
+  in the same window. Do not use that fallback when submission is uncertain.
 - Database changes are additive with backups and explicit persistence checks.
   Tables left by earlier releases stay untouched. Code rollback retains new
   historical evidence and never removes Docker volumes.

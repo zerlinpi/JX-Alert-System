@@ -18,9 +18,10 @@ import re
 from sqlalchemy import or_, select, update
 
 from jx_alert.config import get_settings
+from jx_alert.notifications.cards import card_fits, plain_text, with_mentions
 from jx_alert.notifications.feishu_app import FeishuRejected, FeishuTokenRefused, FeishuUploadRejected
 from jx_alert.notifications.outbox import (
-    CLAIMABLE, DELIVERY_UNKNOWN, PRE_SEND_RETRY, QUESTION_REPLY_PREFIX, NotificationOutbox,
+    CLAIMABLE, DELIVERY_UNKNOWN, PRE_SEND_RETRY, QUESTION_REPLY_PREFIX, NotificationOutbox, enqueue_notification,
 )
 from jx_alert.reports import archive, lanes
 from jx_alert.storage.db import SessionLocal
@@ -47,6 +48,7 @@ UPLOAD_REJECTIONS = {
 }
 # Rate limits are temporary: those uploads are retried like any other failure before sending.
 RATE_LIMITED = frozenset({99991400, 230020})
+CARD_REJECTIONS = frozenset({230025, 230099})
 FILE_KINDS = frozenset({"lane_file"})
 LANE_KINDS = frozenset({"lane", "lane_file"})
 
@@ -61,6 +63,10 @@ class _Blocked(RuntimeError):
 
 class _Unfenced(RuntimeError):
     """A transport returned without its write-ahead boundary; do not resubmit."""
+
+
+class _CardTooLarge(RuntimeError):
+    """The final card with validated mentions exceeds the local sending budget."""
 
 
 def _clock():
@@ -227,6 +233,27 @@ def _send(client, payload, key, fence, mentions, labels, attachment=None):
                             idempotency_key=key, before_submit=fence)
 
 
+def _queue_card_text_fallback(db, job, now):
+    """Keep the original refusal and queue one text equivalent for the same route and window."""
+    payload = job["payload"]
+    card = payload.get("card")
+    lane, delivery = payload.get("jx_lane"), payload["delivery"]
+    if (job["kind"] != "lane" or not isinstance(card, dict)
+            or (lane == "review" and delivery.get("role") == "jx_review_group")):
+        return  # Group review notices have a fixed, card-only content contract.
+    try:
+        message = plain_text(card).strip()
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return
+    if not message or len(message.encode("utf-8")) > 24 * 1024:
+        return
+    extra = {key: value for key, value in payload.items() if key.startswith("jx_")}
+    fallback = enqueue_notification(db, idempotency_key=job["key"] + ":plain-fallback", text=message,
+                                    delivery=delivery, extra={**extra, "jx_fallback_for": job["id"]})
+    if fallback.status == "PENDING" and fallback.attempts == 0:
+        fallback.next_attempt_at = now
+
+
 def process_outbox_batch(batch_size=5, max_attempts=8, outbox_ids=None, *, question_replies_only=False,
                          session_factory=None, client_factory=None, settings=None):
     if outbox_ids is not None and any(type(x) is not int or x <= 0 for x in outbox_ids):
@@ -261,6 +288,7 @@ def process_outbox_batch(batch_size=5, max_attempts=8, outbox_ids=None, *, quest
     sent = failed = 0
     for job in jobs:
         claimed_at, intent, message_id = claim_time, None, None
+        rejected_card = False
         key, payload = job["key"], job["payload"]
 
         def fence(evidence, job=job):
@@ -276,6 +304,9 @@ def process_outbox_batch(batch_size=5, max_attempts=8, outbox_ids=None, *, quest
             if reason:
                 raise _Blocked(reason)
             mentions, labels = _mentions(settings, job["kind"], payload)
+            card = payload.get("card")
+            if job["kind"] == "lane" and card is not None and not card_fits(with_mentions(card, mentions, labels)):
+                raise _CardTooLarge()
             attachment = _attachment(settings, job["kind"], payload)
             if client is None:
                 from jx_alert.notifications.feishu_app import FeishuAppClient
@@ -287,6 +318,9 @@ def process_outbox_batch(batch_size=5, max_attempts=8, outbox_ids=None, *, quest
             status, error, delivered_at = "DELIVERED", None, _utcnow()
         except _Blocked as exc:
             status, error, delivered_at = "SKIPPED", str(exc), None
+        except _CardTooLarge:
+            status, error, delivered_at = "REJECTED", "卡片超过发送前检查的容量限制", None
+            rejected_card = True
         except _LostClaim:
             logger.info("Feishu send skipped after losing outbox claim id=%s", job["id"])
             continue
@@ -310,6 +344,7 @@ def process_outbox_batch(batch_size=5, max_attempts=8, outbox_ids=None, *, quest
                 error = (f"飞书拒绝接收 Excel 文件，未发送（code={exc.code}"
                          + (f"：{UPLOAD_REJECTIONS[exc.code]}）" if exc.code in UPLOAD_REJECTIONS else "）"))
             elif status == "REJECTED" and isinstance(exc, FeishuRejected):
+                rejected_card = exc.code in CARD_REJECTIONS
                 subcode = f", subcode={exc.subcode}" if exc.subcode is not None else ""
                 error = (f"飞书拒绝，未送达（code={exc.code}{subcode}"
                          + (f"：{REJECTIONS[exc.code]}）" if exc.code in REJECTIONS else "）"))
@@ -330,6 +365,8 @@ def process_outbox_batch(batch_size=5, max_attempts=8, outbox_ids=None, *, quest
             # An obsolete attempt must never overwrite a newer worker's result.
             stale_status = "STALE_UNKNOWN" if status == DELIVERY_UNKNOWN else f"STALE_{status}"
             _log(db, key, status if result.rowcount == 1 else stale_status, error=error, message_id=message_id)
+            if rejected_card and result.rowcount == 1:
+                _queue_card_text_fallback(db, job, _utcnow())
             db.commit()
             if result.rowcount == 1:
                 sent += status == "DELIVERED"

@@ -102,6 +102,48 @@ def test_overview_and_csrf_protected_writes(console, settings):
     assert rejected.status_code == 400
 
 
+def test_overview_distinguishes_generation_from_feishu_delivery(console, session_factory):
+    from jx_alert.notifications.outbox import NotificationOutbox, enqueue_notification
+    from jx_alert.storage.models import SyncJob
+
+    target = {"role": "jx_review_lead", "receive_id": "ou_ad_lead", "receive_id_type": "open_id"}
+    initial = ("DELIVERED", "REJECTED", "REJECTED", "SKIPPED", "EXPIRED", "DELIVERY_UNKNOWN", "DEAD")
+    with session_factory() as db:
+        originals = []
+        for index, state in enumerate(initial):
+            original = enqueue_notification(db, idempotency_key=f"jx:review:slot:recipient:{index}", text="复盘",
+                                            delivery=target)
+            original.status = state
+            originals.append(original)
+        old = originals[1]
+        child = enqueue_notification(db, idempotency_key=old.idempotency_key + ":plain-fallback", text="复盘",
+                                     delivery=target, extra={"jx_fallback_for": old.id})
+        unrelated = originals[2]
+        enqueue_notification(db, idempotency_key=unrelated.idempotency_key + ":plain-fallback", text="其他内容",
+                             delivery={**target, "receive_id": "ou_other"}, extra={"jx_fallback_for": unrelated.id}
+                             ).status = "DELIVERED"
+        ids = [item.id for item in originals]
+        db.add(SyncJob(job_type="jx_review", status="SUCCEEDED", metadata_json={
+            "outbox_ids": ids + [ids[0], 999], "report_date": "2026-12-02", "day": "2026-12-04", "missing_attachments": 1}))
+        child_id = child.id
+        db.commit()
+
+    login(console)
+    latest = console.get("/console/api/overview").json()["lanes"]["review"]["last"]
+    assert latest["status"] == "SUCCEEDED" and latest["report_date"] == "2026-12-02"
+    assert latest["delivery"] == {"total": 8, "delivered": 1, "pending": 1, "rejected": 1, "skipped": 1,
+                                   "expired": 1, "uncertain": 1, "failed": 1, "missing": 1, "missing_attachments": 1}
+    with session_factory() as db:
+        db.get(NotificationOutbox, child_id).status = "DELIVERED"
+        db.commit()
+    result = console.get("/console/api/overview").json()["lanes"]["review"]["last"]["delivery"]
+    assert result == {**{key: value for key, value in latest["delivery"].items() if key != "pending"},
+                      "delivered": 2, "text_delivered": 1}
+    listing = {row["id"]: row for row in console.get("/console/api/deliveries").json()["rows"]}
+    assert listing[child_id]["lane"] == "异常复盘（文本补发）"
+    assert listing[ids[1]]["status"] == "REJECTED"
+
+
 def test_secrets_are_write_only(console):
     headers = login(console)
     view = console.get("/console/api/sparkx").json()

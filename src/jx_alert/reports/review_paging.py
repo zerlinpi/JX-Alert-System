@@ -1,10 +1,9 @@
 """Keep each operator's records and explanation together in one Feishu message."""
 import re
 
-from jx_alert.notifications.cards import MAX_TABLES, card_fits, markdown, md_safe, shell
+from jx_alert.notifications.cards import card_fits, markdown, md_safe, shell
 
 _HEADERS = ("店铺", "广告活动", "异常", "关键数据")
-_TABLE_START = "| " + " | ".join(_HEADERS) + " |\n"
 _OVERVIEW = "复盘概览"
 # Feishu's Markdown renderer paginates tables at five data rows. Use exact-sized
 # blocks so the only navigation needed to see an operator's notes is its arrow.
@@ -125,14 +124,6 @@ def _pack(items, fits):
     return groups
 
 
-def _fits(value):
-    """Count rendered Markdown tables, which the native-card check cannot see."""
-    return card_fits(value) and sum(
-        child.get("tag") == "markdown" and child.get("content", "").startswith(_TABLE_START)
-        for panel in value["body"]["elements"] for child in panel["elements"]
-    ) <= MAX_TABLES
-
-
 def combine(values):
     """Render the review as initially collapsed sections, splitting oversized messages without opening them."""
     if not values:
@@ -146,7 +137,7 @@ def combine(values):
     test_title = f"{title}（999/999）"
 
     def fits(elements):
-        return _fits(shell(test_title, elements, color))
+        return card_fits(shell(test_title, elements, color))
 
     if overview:
         owners.append((_OVERVIEW, [], overview))

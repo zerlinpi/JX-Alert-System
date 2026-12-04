@@ -290,6 +290,66 @@ def test_every_verified_operator_gets_own_review_independently_of_model_flags(se
         assert receipt.metadata_json["operator_copies"] == 3
 
 
+def test_operator_with_findings_also_receives_other_assigned_shops(settings, session_factory):
+    map_operators(settings, {"101": ("ou_op1", "运营甲"), "102": ("ou_op2", "运营乙"),
+                             "104": ("ou_op1", "运营甲")})
+    with session_factory() as db:
+        queued = lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner_for())
+        assert queued["status"] == "QUEUED"
+        own = next(row for row in rows(db) if row.chat_id == "ou_op1")
+        assert own.payload["delivery"]["profiles"] == ["101", "104"]
+        combined = own.payload["card"]
+        panel, = combined["body"]["elements"]
+        text = "\n".join(value["content"] for value in panel["elements"] if value["tag"] == "markdown")
+        assert "SP-Auto" in text and "本次复盘未列出以下店铺的异常活动" in text and "陈子俊" in text
+        assert "SP-Exact" not in text
+        own_book = next(row for row in rows(db, excel=True) if row.chat_id == "ou_op1")
+        text = excel_strings(settings, own_book)
+        assert "SP-Auto" in text and "陈子俊" in text and "SP-Exact" not in text
+        group = next(row for row in rows(db) if row.chat_id == GROUP_CHAT)
+        assert group.payload["delivery"]["mentions"]["ou_op1"] == ["101"]
+
+
+def test_review_uses_latest_operator_after_mapping_changes_during_generation(settings, session_factory):
+    map_operators(settings, {"101": ("ou_op1", "运营甲")})
+    original = runner_for()
+
+    def moved(*args, **kwargs):
+        response = original(*args, **kwargs)
+        map_operators(settings, {"101": ("ou_op2", "运营乙")})
+        return response
+
+    with session_factory() as db:
+        queued = lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=moved)
+        assert queued["status"] == "QUEUED"
+        operator, = [row for row in rows(db) if row.payload["delivery"]["role"] == "jx_review_operator"]
+        assert operator.chat_id == "ou_op2" and operator.payload["delivery"]["profiles"] == ["101"]
+        assert "SP-Auto" in str(operator.payload["card"])
+
+
+def test_review_scope_mismatch_records_failure_before_any_part_is_queued(settings, session_factory, monkeypatch):
+    map_operators(settings, {"101": ("ou_op1", "运营甲"), "102": ("ou_op2", "运营乙")})
+    original = lanes._review_layout
+
+    def omit_operator(*args, **kwargs):
+        layout = original(*args, **kwargs)
+        layout.operator_copies.pop("ou_op2")
+        return layout
+
+    monkeypatch.setattr(lanes, "_review_layout", omit_operator)
+    with session_factory() as db:
+        result = lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=runner_for())
+        assert result["status"] == "FAILED" and result["error"] == "REVIEW_SCOPE_MISMATCH"
+        assert not rows(db) and not rows(db, excel=True)
+        failed = db.scalar(select(SyncJob).where(SyncJob.job_type == "jx_review"))
+        assert failed.status == "FAILED" and failed.metadata_json["error"] == "REVIEW_SCOPE_MISMATCH"
+        # A repair can retry the same review in its normal recovery window.
+        monkeypatch.setattr(lanes, "_review_layout", original)
+        recovered = lanes.queue_morning_lane(db, settings, "review", now=SEND + timedelta(minutes=10),
+                                             runner=runner_for())
+        assert recovered["status"] == "QUEUED"
+
+
 def test_group_only_review_records_no_findings_without_queuing_empty_notice(settings, session_factory):
     enable(settings, review={"to_lead": False, "to_operators": False, "to_group": True})
     result = lane_result("review", content="本次复盘未列出异常活动。", stores=[])
@@ -696,17 +756,27 @@ def test_excel_copies_are_dated_and_hold_the_report_tables(settings, session_fac
     assert 'autoFilter ref="A1:P3"' in detail and "&quot;$&quot;#,##0.00" in styles
 
 
-def test_a_message_without_its_excel_still_goes_out(settings, session_factory, monkeypatch):
+@pytest.mark.parametrize(("lane", "missing", "cards_count"), [("daily", 2, 2), ("review", 2, 3), ("hourly", 3, 3)])
+def test_a_message_without_its_excel_still_goes_out_and_records_missing_copies(
+        settings, session_factory, monkeypatch, lane, missing, cards_count):
     from jx_alert.reports import archive
 
     def broken(*args, **kwargs):
         raise archive.ArchiveError("disk full")
 
     monkeypatch.setattr(archive, "save", broken)
+    map_operators(settings, {"101": ("ou_op1", "运营甲")})
+    enable(settings, hourly={"to_operators": True})
     with session_factory() as db:
-        assert lanes.queue_morning_lane(db, settings, "daily", now=SEND, runner=runner_for())["status"] == "QUEUED"
+        if lane == "hourly":
+            result = lanes.run_hourly(db, settings, now=HOUR, runner=runner_for())
+        else:
+            result = lanes.queue_morning_lane(db, settings, lane, now=SEND, runner=runner_for())
+        assert result["status"] == "QUEUED"
         db.commit()
-        assert len(rows(db)) == 2 and rows(db, excel=True) == []
+        assert len(rows(db)) == cards_count and rows(db, excel=True) == []
+        receipt = db.scalar(select(SyncJob).where(SyncJob.job_type == f"jx_{lane}"))
+        assert receipt.metadata_json["missing_attachments"] == missing and receipt.status == "SUCCEEDED"
 
 
 def test_a_test_send_reaches_every_lead_with_its_excel(settings, session_factory, routing):

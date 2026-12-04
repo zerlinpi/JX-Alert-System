@@ -200,6 +200,11 @@ def _by_store(findings):
     return grouped.values()
 
 
+def _numbered_cards(title, pages):
+    return [shell(title + (f"（{index}/{len(pages)}）" if len(pages) > 1 else ""), page, color="orange")
+            for index, page in enumerate(pages, 1)]
+
+
 def _owner_cards(title, label, items, *, details=None, private=False, reserve=0):
     heading = markdown(f"**{md_safe(label, 48)}**")
     pages, shown_stores = [], set()
@@ -242,8 +247,7 @@ def _owner_cards(title, label, items, *, details=None, private=False, reserve=0)
         current.append(item)
     if current:
         finish(current)
-    return [shell(title + (f"（{index}/{len(pages)}）" if len(pages) > 1 else ""), page, color="orange")
-            for index, page in enumerate(pages, 1)]
+    return _numbered_cards(title, pages)
 
 
 def _store_note(line, aliases, allowed):
@@ -553,8 +557,7 @@ def _status_copy(title, label, shop_names):
             current = []
         current.append(element)
     parts.append(current)
-    pages = [shell(title + (f"（{index}/{len(parts)}）" if len(parts) > 1 else ""),
-                   [label_line, scope_heading, *items], "orange") for index, items in enumerate(parts, 1)]
+    pages = _numbered_cards(title, [[label_line, scope_heading, *items] for items in parts])
     excel = "\n\n".join((f"**{label}**", "**复盘范围**", _UNLISTED, "、".join(shop_names)))
     return pages, excel
 
@@ -576,7 +579,12 @@ def _private_copies(title, roster, names, directory, allowed, groups, owner_name
         if items:
             pages = _owner_cards(title, label, items, private=True)
             excel = _workbook({owner: items}, owner_names, private=True)
-            profiles = sorted({item.pid for item in items}, key=int)
+            uncovered = scope - {item.pid for item in items}
+            if uncovered:
+                status, detail = _status_copy(title, label, [names.get(pid, roster[pid]["name"]) for pid in profiles
+                                                             if pid in uncovered])
+                pages = _numbered_cards(title, [page["body"]["elements"] for page in pages + status])
+                excel = excel.rstrip() + "\n\n" + detail.split("\n\n", 1)[1]
         else:
             pages, excel = _status_copy(title, label, [names.get(pid, roster[pid]["name"]) for pid in profiles])
         result[owner] = pages, excel, profiles

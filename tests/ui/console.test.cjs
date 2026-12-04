@@ -16,6 +16,20 @@ test("times are shown in Beijing time", () => {
   assert.equal(consoleUi.formatTime("not a date"), "—");
 });
 
+test("generation cannot imply successful Feishu delivery", () => {
+  const last = { status: "SUCCEEDED", queued: 4, delivery: { total: 4, delivered: 1, text_delivered: 1,
+    rejected: 1, pending: 1, uncertain: 1 } };
+  assert.equal(consoleUi.runLabel(last.status).text, "已生成");
+  assert.deepEqual(consoleUi.runDelivery(last), {
+    text: "送达 1/4 条（文本补发 1 条） · 等待或发送中 1 条 · 飞书拒绝 1 条 · 待核实 1 条",
+    tone: "bad",
+  });
+  assert.equal(consoleUi.runDelivery({ queued: 4 }).text, "入队 4 条，回执待核实");
+  assert.equal(consoleUi.runDelivery({ reason: "NO_FINDINGS" }).text, "本次无需发送");
+  assert.deepEqual(consoleUi.runDelivery({ delivery: { total: 2, delivered: 2, missing_attachments: 1 } }),
+    { text: "送达 2/3 条 · Excel 未生成 1 份", tone: "bad" });
+});
+
 test("bold markers become separate segments without interpreting any markup", () => {
   assert.deepEqual(consoleUi.parseBold("**一、最严重**：<at id=ou_x>"), [
     { text: "一、最严重", bold: true }, { text: "：<at id=ou_x>", bold: false }]);

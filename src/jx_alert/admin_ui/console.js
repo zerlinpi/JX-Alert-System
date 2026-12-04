@@ -20,7 +20,9 @@
     SENDING: ["发送中", "info"], DELIVERY_UNKNOWN: ["可能已提交（不自动重发）", "warn"], SKIPPED: ["已跳过", ""],
     EXPIRED: ["已过发送时段", ""], DEAD: ["发送失败", "bad"], REJECTED: ["飞书拒绝", "bad"],
   };
-  const RUNS = { SUCCEEDED: ["成功", "ok"], FAILED: ["失败", "bad"], SKIPPED: ["跳过", "warn"] };
+  const RUNS = { SUCCEEDED: ["已生成", "ok"], FAILED: ["生成失败", "bad"], SKIPPED: ["跳过", "warn"] };
+  const RUN_DELIVERY = { pending: "等待或发送中", rejected: "飞书拒绝", failed: "发送失败", skipped: "跳过",
+                         expired: "超时未发", uncertain: "待核实", missing: "缺少记录" };
   const TOGGLES = { daily: ["enabled", "to_group", "mention_operators", "to_lead"],
                     review: ["enabled", "to_group", "mention_operators", "to_lead", "to_operators", "weekly"],
                     hourly: ["enabled", "to_group", "mention_operators", "to_lead", "to_operators"] };
@@ -78,6 +80,26 @@
   function runLabel(status) {
     const found = RUNS[status];
     return found ? { text: found[0], tone: found[1] } : { text: status || "尚未运行", tone: "" };
+  }
+
+  function runDelivery(last) {
+    if (!last) return { text: "—", tone: "" };
+    const delivery = last.delivery || {};
+    const missingFiles = delivery.missing_attachments || 0;
+    const total = (delivery.total || 0) + missingFiles;
+    if (!total) {
+      if (last.queued) return { text: `入队 ${last.queued} 条，回执待核实`, tone: "warn" };
+      return { text: last.reason === "NO_FINDINGS" ? "本次无需发送" : "未入队", tone: "" };
+    }
+    const base = `送达 ${delivery.delivered || 0}/${total} 条`;
+    const text = [base + (delivery.text_delivered ? `（文本补发 ${delivery.text_delivered} 条）` : "")];
+    for (const [key, label] of Object.entries(RUN_DELIVERY)) {
+      if (delivery[key]) text.push(`${label} ${delivery[key]} 条`);
+    }
+    if (missingFiles) text.push(`Excel 未生成 ${missingFiles} 份`);
+    const tone = delivery.rejected || delivery.failed || delivery.expired || delivery.missing || missingFiles ? "bad"
+      : delivery.skipped || delivery.uncertain ? "warn" : delivery.delivered === total ? "ok" : "info";
+    return { text: text.join(" · "), tone };
   }
 
   function formatTime(iso) {
@@ -372,7 +394,7 @@
     function laneResult(last) {
       if (!last) return "—";
       const parts = [runLabel(last.status).text];
-      if (last.queued) parts.push(`排队 ${last.queued} 条`);
+      if (last.report_date) parts.push(`美西报表日 ${last.report_date}`);
       if (last.findings !== undefined && last.findings !== null) parts.push(`提醒 ${last.findings} 个`);
       if (last.sparkx_calls) parts.push(`查询 SparkX ${last.sparkx_calls} 次`);
       if (last.tokens) parts.push(`Token ${formatTokens(last.tokens)}` + (last.model ? `（${last.model}）` : ""));
@@ -397,7 +419,7 @@
           deepseek.configured ? { text: "可用", tone: "ok" } : { text: "待配置", tone: "warn" }, "deepseek"),
         stat("飞书发送", feishu.delivery_enabled ? "已开启" : (feishu.dry_run ? "演练模式" : "未开启"),
           "通知群：" + (feishu.group || "未设置") + (feishu.bot_enabled ? " · 机器人已开启" : " · 机器人未开启"),
-          feishu.delivery_enabled ? { text: "正常", tone: "ok" } : { text: "不发送", tone: "warn" }, "notifications"),
+          feishu.delivery_enabled ? null : { text: "不发送", tone: "warn" }, "notifications"),
         stat("店铺", `${stores.monitored || 0} / ${stores.authorized || 0}`,
           [`纳入通知 / Token 授权；${stores.mapped || 0} 家已指定运营；更新于 ${formatTime(stores.roster_at)}`,
            Object.keys(stores.sites || {}).length ? "纳入通知：" + Object.entries(stores.sites)
@@ -407,8 +429,8 @@
         const lane = lanes[key] || {}, last = lane.last || null;
         const when = key === "hourly" && lane.start_hour !== undefined ? `每小时 ${lane.start_hour}:05–${lane.end_hour}:00` : meta.when;
         return row([meta.label, when, badge(lane.enabled ? { text: "开启", tone: "ok" } : { text: "关闭", tone: "" }),
-          last ? formatTime(last.at) : "—", laneResult(last)]);
-      }), "", 5);
+          last ? formatTime(last.at) : "—", laneResult(last), badge(runDelivery(last))]);
+      }), "", 6);
       fill("recent-rows", (data.recent || []).map((item) => row([formatTime(item.created_at), item.lane, item.recipient,
         badge(statusLabel(item.status))])), "还没有发送记录。", 4);
     }
@@ -1279,7 +1301,7 @@
     show(Object.hasOwn(loaders, previous) ? previous : "overview");
   }
 
-  return { start, statusLabel, runLabel, formatTime, parseBold, cardText, filterStores, storeCounts, siteOptions, promptValue,
+  return { start, statusLabel, runLabel, runDelivery, formatTime, parseBold, cardText, filterStores, storeCounts, siteOptions, promptValue,
            lanePayload, setupSteps, formatTokens, previewStateText, mentionText, leadList, leadNames, skillState, fileSize,
            writeLabel, LANES };
 });

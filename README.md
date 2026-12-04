@@ -11,6 +11,8 @@
 
 通知与接收方式可在管理台独立开关。复盘明细和 Excel 仅私聊发送，未映射店铺保留在全量复盘。通知的 Excel 保存在服务器 `data/reports/`，管理台可下载。预览可测试发送到选定的接收位置，复盘群测试仅发简短提醒。测试不重新调用 DeepSeek，也不计入定时发送。默认模型为 `deepseek-flash`。
 
+管理台分别显示报告生成和飞书送达结果。卡片超出发送限制或飞书明确拒绝卡片格式时，系统会在原发送时段内向同一收件人发一份文本版。飞书返回结果不明时，发送记录会提示人工核对。
+
 ## DeepSeek 如何使用 SparkX
 
 - 工具：三条通知、预览和测试发送只拿到 SparkX 标记为只读（`readOnlyHint`）且在白名单内的工具（`get_user_authorized_context`、`get_ads_perf`、`get_entity_metadata`、`get_operation_log` 等），工具名称、说明和参数结构与 SparkX 原样一致。

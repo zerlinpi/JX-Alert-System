@@ -379,38 +379,42 @@ def _review_notice():
 
 def _queue_review(db, settings, result, directory, routes, plans, config, now, layout, full_cards, extra):
     ids, files, operators = [], [], {}
+    missing_attachments = 0
     day, title = extra["jx_day"], _title("review", result)
     full = [plan for plan in plans if plan["role"] == recipients.role("review", "lead")]
-    if layout.cards:
-        archive_copy = save_book(settings, "review", lambda: report_book(
-            "review", result, layout.workbook_text, now, title=title), now)
-        files += [archive_copy["name"]] if archive_copy else []
-        for delivery in full:
-            ids += _queue_message(db, "review", day, delivery, full_cards, archive_copy, now, extra)
+    copies = []
     if config["to_operators"]:
         covered = {pid for pid in result["profiles"] if pid in result["roster"]
                    and directory_module.monitored(directory, pid)}
         lead_ids = {plan["receive_id"] for plan in full} if full_cards else set()
         for delivery in recipients.operator_deliveries(settings, routes, directory, "review", covered,
                                                         exclude=lead_ids):
-            uid = delivery["receive_id"]
-            if uid not in layout.operator_copies:
-                continue
-            values, text, profiles = layout.operator_copies[uid]
-            if not values or not profiles or not set(profiles) <= set(delivery["profiles"]):
-                # An unverified report scope must never leave the outbox.
-                _LOG.warning("Skipping review copy with inconsistent operator profile scope")
-                continue
-            delivery = {**delivery, "profiles": profiles}
-            own = save_book(settings, "review", lambda: report_book("review", result, text, now, title=title),
-                            now, who=delivery["name"])
-            files += [own["name"]] if own else []
-            queued = _queue_message(db, "review", day, delivery, review_paging.combine(values), own, now,
-                                    {**extra, "jx_profiles": profiles, "jx_review_scoped": True})
-            if queued:
-                affected = {pid for page_uid, page_profiles in layout.scopes if page_uid == uid for pid in page_profiles}
-                operators[uid] = sorted(affected, key=int)
-                ids += queued
+            values, text, profiles = layout.operator_copies.get(delivery["receive_id"], ([], "", []))
+            if not values or set(profiles) != set(delivery["profiles"]):
+                raise tasks.ReviewOutputError("REVIEW_SCOPE_MISMATCH", "复盘运营副本与当前店铺分配不一致，未排队发送。")
+            copies.append((delivery, values, text))
+    if layout.cards:
+        archive_copy = save_book(settings, "review", lambda: report_book(
+            "review", result, layout.workbook_text, now, title=title), now)
+        files += [archive_copy["name"]] if archive_copy else []
+        for delivery in full:
+            queued = _queue_message(db, "review", day, delivery, full_cards, archive_copy, now, extra)
+            if queued and archive_copy is None:
+                missing_attachments += 1
+            ids += queued
+    for delivery, values, text in copies:
+        uid, profiles = delivery["receive_id"], delivery["profiles"]
+        own = save_book(settings, "review", lambda: report_book("review", result, text, now, title=title),
+                        now, who=delivery["name"])
+        files += [own["name"]] if own else []
+        queued = _queue_message(db, "review", day, delivery, review_paging.combine(values), own, now,
+                                {**extra, "jx_profiles": profiles, "jx_review_scoped": True})
+        if queued:
+            if own is None:
+                missing_attachments += 1
+            affected = {pid for page_uid, page_profiles in layout.scopes if page_uid == uid for pid in page_profiles}
+            operators[uid] = sorted(affected, key=int)
+            ids += queued
     if layout.affected_profiles:
         for delivery in plans:
             if delivery["role"] != recipients.role("review", "group"):
@@ -422,7 +426,7 @@ def _queue_review(db, settings, result, directory, routes, plans, config, now, l
                               {"jx_day": day, "jx_review_notice": True})
             if notice:
                 ids.append(notice)
-    return ids, files, len(operators)
+    return ids, files, len(operators), missing_attachments
 
 
 def _gate(settings, config, now):
@@ -485,12 +489,26 @@ def queue_morning_lane(db, settings, lane, *, now, runner=None):
     title = _title(lane, result)
     names = _names(result)
     extra = {"jx_day": day, "jx_profiles": result["profiles"]}
-    scoped = 0
+    scoped = missing_attachments = 0
     if lane == "review":
+        # Refresh the audience after analysis. An operator can change while the report is generated.
+        config = lane_settings.load(settings)["lanes"][lane]
+        if not config["enabled"]:
+            return {"status": "DISABLED"}
+        if config["weekly"] and local.weekday() != 0:
+            return {"status": "NOT_SCHEDULED_TODAY"}
+        directory = directory_module.load(settings)
+        routing_data = recipients.routing(settings)
+        plans = _morning_plan(settings, routing_data, lane, config)
         layout = _review_layout(result, directory, names, title)
         values = review_paging.combine(layout.cards)
-        ids, files, scoped = _queue_review(db, settings, result, directory, routing_data, plans, config, now,
-                                           layout, values, extra)
+        try:
+            ids, files, scoped, missing_attachments = _queue_review(
+                db, settings, result, directory, routing_data, plans, config, now, layout, values, extra)
+        except tasks.ReviewOutputError as exc:
+            failure = _failure(exc)
+            _receipt(db, lane, "FAILED", now, day=day, **failure)
+            return {"status": "FAILED", **failure}
         if not ids and (layout.affected_profiles or not plans):
             return _skip_morning_no_recipient(db, lane, now, day, jobs)
     else:
@@ -504,7 +522,11 @@ def queue_morning_lane(db, settings, lane, *, now, runner=None):
         plans = _mention_operators(plans, settings, routing_data, directory, config, lane, set(result["stores"]), names)
         ids = []
         for delivery in plans:
-            ids += _queue_message(db, lane, day, delivery, _for(delivery, lane, values, lead_values), attachment, now, extra)
+            queued = _queue_message(db, lane, day, delivery, _for(delivery, lane, values, lead_values), attachment, now,
+                                    extra)
+            if queued and attachment is None:
+                missing_attachments += 1
+            ids += queued
     db.flush()
     affected = result["stores"]
     comparison = {}
@@ -515,7 +537,7 @@ def queue_morning_lane(db, settings, lane, *, now, runner=None):
             comparison.update(reason="NO_FINDINGS", message="本次复盘未列出可通知的异常活动。")
     _receipt(db, lane, "SUCCEEDED", now, day=day, outbox_ids=ids, cards=len(values), stores=affected,
              report_date=result["report_date"], window=result["window"], operator_copies=scoped, files=files,
-             **comparison,
+             missing_attachments=missing_attachments, **comparison,
              store_count=len(result["profiles"]), **_summary(result))
     return {"status": "NO_FINDINGS" if lane == "review" and not ids else "QUEUED", "outbox_ids": ids}
 
@@ -577,6 +599,7 @@ def run_hourly(db, settings, *, now, runner=None):
     names, operators = _labels(result, directory)
     extra = {"jx_slot": slot, "jx_marketplace_day": marketplace_day}
     ids, alerted, files = [], set(), []
+    missing_attachments = 0
     if findings:
         value = cards.hourly_card(findings, day=result["day"], time=result["time"], names=names,
                                   operators=operators)
@@ -595,6 +618,8 @@ def run_hourly(db, settings, *, now, runner=None):
             if value is not None and (row_id := _enqueue(db, "hourly", slot, delivery, card, now, group_extra)):
                 ids.append(row_id)
                 ids += _enqueue_file(db, "hourly", slot, delivery, attachment, now, group_extra)
+                if attachment is None:
+                    missing_attachments += 1
                 alerted.update(tasks.finding_key(item) for item in findings)
         if config["to_operators"]:
             leads = {plan["receive_id"] for plan in plans if plan["receive_id_type"] == "open_id"}
@@ -613,11 +638,13 @@ def run_hourly(db, settings, *, now, runner=None):
                                                                              scoped=True), now, who=delivery["name"])
                     files += [copy["name"]] if copy else []
                     ids += _enqueue_file(db, "hourly", slot, delivery, copy, now, own_extra)
+                    if copy is None:
+                        missing_attachments += 1
                     alerted.update(tasks.finding_key(item) for item in own)
     db.flush()
     _receipt(db, "hourly", "SUCCEEDED", now, slot=slot, marketplace_day=marketplace_day, outbox_ids=ids,
              alerted=sorted(alerted), findings=len(findings), dropped=result.get("dropped", 0), files=files,
-             store_count=len(result["profiles"]), **_summary(result))
+             missing_attachments=missing_attachments, store_count=len(result["profiles"]), **_summary(result))
     return {"status": "QUEUED" if ids else "NO_FINDINGS", "outbox_ids": ids}
 
 

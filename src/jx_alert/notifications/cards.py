@@ -16,6 +16,8 @@ _MD = str.maketrans({"<": "＜", ">": "＞", "[": "［", "]": "］", "(": "（",
 MAX_WIRE_BYTES = 20 * 1024
 MAX_TABLES = 5
 MAX_COMPONENTS = 200
+_MAX_TABLES_PER_MARKDOWN = 4
+_MARKDOWN_SEPARATOR = re.compile(r"\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)*\|?")
 
 
 def plain(value, maximum=500):
@@ -55,8 +57,14 @@ def simple_card(title, text, color="blue"):
     return shell(title, [markdown(md_safe(text, 2000))], color)
 
 
+def _markdown_tables(content):
+    lines = content.splitlines()
+    return sum(bool(previous.strip()) and "|" in previous + line and _MARKDOWN_SEPARATOR.fullmatch(line.strip())
+               is not None for previous, line in zip(lines, lines[1:]))
+
+
 def card_fits(value, reserve=0):
-    """Bound Feishu's component counts and JSON-in-JSON wire size.
+    """Bound Feishu's table counts (native and rich text), components and wire size.
 
     ``reserve`` keeps room for the @-mention line added at send time.
     https://open.feishu.cn/document/feishu-cards/feishu-card-cardkit/components/table
@@ -66,7 +74,14 @@ def card_fits(value, reserve=0):
         item = pending.pop()
         if isinstance(item, dict):
             components += "tag" in item
-            tables += item.get("tag") == "table"
+            tag = item.get("tag")
+            if tag == "table":
+                tables += 1
+            elif tag == "markdown" and isinstance(content := item.get("content"), str):
+                count = _markdown_tables(content)
+                if count > _MAX_TABLES_PER_MARKDOWN:
+                    return False
+                tables += count
             if tables > MAX_TABLES or components > MAX_COMPONENTS:
                 return False
             pending.extend(item.values())
@@ -108,13 +123,21 @@ def with_mentions(value, open_ids, labels=None):
 def plain_text(card):
     """Readable text dump for previews, logs and tests."""
     parts = [card["header"]["title"]["content"]]
-    for element in card["body"]["elements"]:
-        if element["tag"] == "markdown":
-            parts.append(html.unescape(element["content"]))
-        elif element["tag"] == "table":
-            names = [column["name"] for column in element["columns"]]
-            parts.append(" | ".join(column["display_name"] for column in element["columns"]))
-            parts.extend(" | ".join(str(row[name]) for name in names) for row in element["rows"])
-        elif element["tag"] == "hr":
-            parts.append("—" * 8)
+
+    def append(elements):
+        for element in elements:
+            tag = element["tag"]
+            if tag == "markdown":
+                parts.append(html.unescape(element["content"]))
+            elif tag == "table":
+                names = [column["name"] for column in element["columns"]]
+                parts.append(" | ".join(column["display_name"] for column in element["columns"]))
+                parts.extend(" | ".join(str(row[name]) for name in names) for row in element["rows"])
+            elif tag == "collapsible_panel":
+                parts.append(element["header"]["title"]["content"])
+                append(element["elements"])
+            elif tag == "hr":
+                parts.append("—" * 8)
+
+    append(card["body"]["elements"])
     return "\n".join(parts)

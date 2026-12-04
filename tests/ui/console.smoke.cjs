@@ -86,7 +86,9 @@ const responses = {
     skills: { installed: false, release: null, count: 0 },
     feishu: { delivery_enabled: true, scheduler_enabled: true, group: "日报群", company_lead: false, ad_lead: true, bot_enabled: true },
     stores: { authorized: 4, monitored: 3, mapped: 2, roster_at: "2026-11-24T00:30:00Z", sites: { "美国": 2, "加拿大": 1 } },
-    lanes: { daily: { enabled: true, last: { status: "SUCCEEDED", at: "2026-11-24T00:31:00Z", queued: 2, sparkx_calls: 6, tokens: 183000, model: "deepseek-flash" } },
+    lanes: { daily: { enabled: true, last: { status: "SUCCEEDED", at: "2026-11-24T00:31:00Z", queued: 2,
+               report_date: "2026-11-22", delivery: { total: 2, delivered: 1, rejected: 1 },
+               sparkx_calls: 6, tokens: 183000, model: "deepseek-flash" } },
              review: { enabled: true, last: null }, hourly: { enabled: false, last: null, start_hour: 9, end_hour: 24 } },
     recent: [{ created_at: "2026-11-24T00:31:00Z", lane: "08:30 日报", recipient: "负责人：老板", status: "DELIVERED" }], csrf: "a".repeat(64) }),
   "GET /console/api/stores": () => ({ revision: "0".repeat(64), roster_at: "2026-11-24T00:30:00Z", rows: storeRows() }),
@@ -193,6 +195,9 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
     && $("status-cards").textContent.includes("纳入通知：美国 2 · 加拿大 1")]);
   checks.push(["lane rows", $("lane-rows").children.length === 3 && $("lane-rows").textContent.includes("查询 SparkX 6 次")
     && $("lane-rows").textContent.includes("Token 18.3 万（deepseek-flash）")]);
+  checks.push(["run generation and delivery are distinct", $("lane-rows").rows[0].cells[4].textContent.includes("美西报表日 2026-11-22")
+    && $("lane-rows").rows[0].cells[5].textContent === "送达 1/2 条 · 飞书拒绝 1 条"
+    && $("lane-rows").rows[0].cells[5].querySelector(".badge.bad") !== null]);
   checks.push(["recent rows", $("recent-rows").textContent.includes("已送达")]);
 
   click(doc.querySelector('[data-view="stores"]'));

@@ -1,7 +1,7 @@
 """DeepSeek Markdown → Feishu cards, and the hourly alert table."""
 import json
 
-from jx_alert.notifications.cards import card_fits, mention_line, plain_text, with_mentions
+from jx_alert.notifications.cards import card_fits, markdown, mention_line, plain_text, shell, table, with_mentions
 from jx_alert.reports import cards
 from lane_fakes import HOURLY_FINDINGS
 
@@ -37,10 +37,52 @@ def test_long_reports_are_split_within_the_five_table_limit():
     assert values[-1]["body"]["elements"][-1]["tag"] == "table"
 
 
-def test_tables_keep_at_most_sixty_rows():
+def test_tables_page_at_sixty_rows_without_dropping_any():
     text = "| 店铺 |\n|---|\n" + "\n".join(f"| s{i} |" for i in range(75))
     elements = cards.markdown_elements(text)
-    assert len(elements[0]["rows"]) == 60 and elements[1]["content"] == "另有 15 行未展开。"
+    assert [len(element["rows"]) for element in elements] == [60, 15]
+    assert elements[1]["rows"][-1] == {"c0": "s74"}
+
+
+def test_shared_limits_count_tables_in_nested_rich_text():
+    grid = "| 店铺 | 花费 |\n| :--- | ---: |\n| 店甲 | $3 |"
+    native = table(["店铺"], [["店乙"]])
+    panel = {"tag": "collapsible_panel", "header": {"title": {"content": "运营甲"}}, "expanded": False,
+             "elements": [markdown("\n\n".join([grid] * 4))]}
+    mixed = shell("复盘", [native, panel, markdown("合计\n---\n——")])
+    assert card_fits(mixed)
+    assert not card_fits(shell("复盘", [native, panel, markdown(grid)]))
+    assert not card_fits(shell("复盘", [markdown("\n\n".join([grid] * 5))]))
+
+
+def test_fallback_plain_text_includes_folded_owner_data_in_order():
+    inner = {"tag": "collapsible_panel", "header": {"title": {"content": "店乙"}}, "expanded": False,
+             "elements": [markdown("第二条说明")]}
+    panel = {"tag": "collapsible_panel", "header": {"title": {"content": "运营甲"}}, "expanded": False,
+             "elements": [table(["店铺"], [["店甲"]]), markdown("第一条说明"), inner]}
+    assert plain_text(shell("复盘", [panel, markdown("摘要")])) == "复盘\n运营甲\n店铺\n店甲\n第一条说明\n店乙\n第二条说明\n摘要"
+
+
+def test_long_daily_report_keeps_oversized_rows_and_last_paragraph():
+    headers = "| " + " | ".join(f"列{i}" for i in range(16)) + " |"
+    separator = "|" + "|".join("---" for _ in range(16)) + "|"
+    row = "| " + " | ".join("长" * 470 + f"末尾{i}号" for i in range(16)) + " |"
+    first = "\n".join((headers, separator, row))
+    long_note = "分段保留" * 7300 + "最后一段结束"
+    values = cards.report_cards("日报", first + "\n\n" + long_note)
+    assert len(values) > 4 and all(card_fits(value, cards.MENTION_RESERVE if i == 0 else 0)
+                                   for i, value in enumerate(values))
+    content = "".join(element["content"] for value in values for element in value["body"]["elements"])
+    assert all(f"末尾{i}号" in content for i in range(16))
+    assert long_note in content
+    assert values[-1]["header"]["title"]["content"] == f"日报（{len(values)}/{len(values)}）"
+
+
+def test_bot_reply_limit_discloses_truncation_and_numbers_actual_pages():
+    values = cards.report_cards("回答", "长回复" * 9000, reserve=0, max_cards=3)
+    assert len(values) == 3 and all(card_fits(value) for value in values)
+    assert values[-1]["header"]["title"]["content"] == "回答（3/3）"
+    assert "只展示了一部分" in plain_text(values[-1])
 
 
 def test_hourly_card_groups_findings_and_names_operators_in_the_last_column():
@@ -60,6 +102,16 @@ def test_hourly_card_groups_findings_and_names_operators_in_the_last_column():
     assert not any(word in text for word in ("SparkX", "DeepSeek", "判定", "只读"))
     assert value["body"]["elements"][-1]["tag"] == "table"
     assert cards.hourly_card([], day="d", time="t", names={}, operators={}) is None
+
+
+def test_hourly_keeps_an_alert_when_even_one_row_per_category_is_too_big():
+    wide = "值" * 500
+    findings = [{**HOURLY_FINDINGS[0], "pid": str(i), "category": code, "campaign": wide, "suggestion": wide}
+                for i, code in enumerate(cards.HOURLY_ORDER)]
+    labels = {item["pid"]: wide for item in findings}
+    value = cards.hourly_card(findings, day="2026-11-23", time="22:05", names=labels, operators=labels)
+    assert card_fits(value, cards.MENTION_RESERVE)
+    assert "4 个店铺 4 个广告活动触发提醒" in plain_text(value)
 
 
 def test_the_operator_column_always_comes_last():

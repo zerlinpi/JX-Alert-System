@@ -34,7 +34,7 @@ from jx_alert import admin_feishu
 from jx_alert.ai import deepseek_config
 from jx_alert.console_auth import SESSION_TTL, OwnerPassword, SessionStore
 from jx_alert.notifications.cards import plain_text
-from jx_alert.notifications.outbox import QUESTION_REPLY_PREFIX, NotificationOutbox
+from jx_alert.notifications.outbox import DELIVERY_UNKNOWN, IN_FLIGHT, QUESTION_REPLY_PREFIX, NotificationOutbox
 from jx_alert.notifications.receipt import unique_json_fields
 from jx_alert.ai.deepseek import DeepSeekError
 from jx_alert.reports import archive, lanes
@@ -74,6 +74,9 @@ _LANE_LABELS = {"daily": "08:30 日报", "review": "异常复盘", "hourly": "�
 _ARCHIVE_LABELS = {**_LANE_LABELS, "tests": "测试发送"}
 _WRITE_LABELS = {"RUNNING": "已提交，结果未知", "PREVIEW": "预览（待二次确认）", "EXECUTED": "已执行",
                  "FAILED": "失败", "BLOCKED": "已拦截，未执行"}
+_DELIVERY_COUNTS = {"DELIVERED": "delivered", "REJECTED": "rejected", "DEAD": "failed", "SKIPPED": "skipped",
+                    "EXPIRED": "expired", DELIVERY_UNKNOWN: "uncertain",
+                    **dict.fromkeys(IN_FLIGHT, "pending")}
 
 
 def _digest(value):
@@ -333,6 +336,30 @@ class OwnerConsole:
 
     # ------------------------------------------------------------ views
 
+    def _run_deliveries(self, db, ids):
+        """Keep one outcome per queued message, including a verified fallback's outcome."""
+        if not ids:
+            return {}
+        rows = {row.id: row for row in db.scalars(select(NotificationOutbox).where(NotificationOutbox.id.in_(ids)))}
+        keys = {row.idempotency_key + ":plain-fallback": row for row in rows.values() if row.status == "REJECTED"}
+        fallbacks = {}
+        if keys:
+            children = db.scalars(select(NotificationOutbox).where(NotificationOutbox.idempotency_key.in_(list(keys))))
+            for child in children:
+                original = keys[child.idempotency_key]
+                if ((child.payload or {}).get("jx_fallback_for") == original.id and child.chat_id == original.chat_id
+                        and (child.payload or {}).get("delivery") == (original.payload or {}).get("delivery")):
+                    fallbacks[original.id] = child
+        counts = Counter(total=len(ids))
+        for row_id in ids:
+            fallback = fallbacks.get(row_id)
+            row = fallback or rows.get(row_id)
+            outcome = _DELIVERY_COUNTS.get(row.status, "uncertain") if row else "missing"
+            counts[outcome] += 1
+            if fallback and outcome == "delivered":
+                counts["text_delivered"] += 1
+        return dict(counts)
+
     def _last_runs(self, db):
         result = {}
         for lane, job_type in lanes.JOBS.items():
@@ -342,8 +369,16 @@ class OwnerConsole:
                 message = meta.get("message") if isinstance(meta.get("message"), str) else (
                     SparkXError(meta["error"]).message if isinstance(meta.get("error"), str) else None)
                 usage = meta.get("usage") if isinstance(meta.get("usage"), dict) else {}
+                raw_ids = meta.get("outbox_ids")
+                ids = (list(dict.fromkeys(value for value in raw_ids if type(value) is int and value > 0))
+                       if isinstance(raw_ids, list) else [])
+                delivery = self._run_deliveries(db, ids)
+                missing_attachments = meta.get("missing_attachments")
+                if type(missing_attachments) is int and missing_attachments > 0:
+                    delivery["missing_attachments"] = missing_attachments
                 result[lane] = {"status": job.status, "at": _iso(job.started_at), "error": meta.get("error"),
-                                "queued": len(meta.get("outbox_ids") or []), "findings": meta.get("findings"),
+                                "queued": len(ids), "delivery": delivery,
+                                "report_date": meta.get("report_date"), "findings": meta.get("findings"),
                                 "sparkx_calls": meta.get("sparkx_calls"), "message": message,
                                 "reason": meta.get("reason"), "tokens": usage.get("total_tokens"),
                                 "model": meta.get("model")}
@@ -361,6 +396,8 @@ class OwnerConsole:
             kind = (delivery.get("role") or "").removeprefix("jx_")
             lane, _, who = kind.partition("_") if kind.split("_", 1)[0] in lanes.LANES else ("question", "", kind)
             label = _LANE_LABELS.get(lane, "问答回复") + ("（测试）" if lanes.is_test(row.idempotency_key, payload) else "")
+            if type(payload.get("jx_fallback_for")) is int:
+                label += "（文本补发）"
             result.append({"id": row.id, "lane": label, "test": lanes.is_test(row.idempotency_key, payload),
                            "recipient": _ROLE_LABELS.get(who or kind, "—") + (
                                f"：{delivery['name']}" if isinstance(delivery.get("name"), str) else ""),
