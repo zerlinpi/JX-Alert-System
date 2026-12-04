@@ -2,7 +2,7 @@
 
 daily   08:30 Beijing: DeepSeek queries SparkX and writes the daily report → report group (@ the
         operators of the stores it flags) + 总负责人
-review  08:30 Beijing: reviewed day vs prior seven-day baseline → full copy to 广告负责人, scoped
+review  08:30 Beijing: Pacific intraday vs the same hours on the preceding seven days → full copy to 广告负责人, scoped
         copies to mapped operators, and an optional group reminder without report data
 hourly  every hour inside the owner's window: wasteful/opportunity campaigns today, found by
         DeepSeek and checked against the SparkX rows → report group (@ operators) + 广告负责人;
@@ -271,9 +271,14 @@ def report_book(lane, result, text, now, *, title, responsible=None):
             details=[("对比日", (day - timedelta(days=1)).isoformat()), *_responsible_line(responsible)],
             created=now)
     before = " ~ ".join(result["previous_window"])
+    cutoff = _review_cutoff(result)
+    details = [("前 7 日基准日期（美西）", before)]
+    if cutoff:
+        details = [("数据截至（美西）", f"{cutoff} 前"),
+                   ("前 7 日同时段基准日期（美西）", before)]
     return workbook.review_name(result["report_date"]), workbook.report_book(
         title, text, period_label="统计日（美西）", period=result["report_date"],
-        details=[("前 7 日基准日期（美西）", before), *_responsible_line(responsible)], created=now)
+        details=[*details, *_responsible_line(responsible)], created=now)
 
 
 def alerts_book(result, findings, names, operators, now, *, scoped=False, responsible=None):
@@ -339,7 +344,21 @@ def _summary(result):
 def _title(lane, result):
     if lane == "daily":
         return f"广告日报 · {result['report_date']}"
+    if cutoff := _review_cutoff(result):
+        return f"广告异常复盘 · {result['report_date']} 美西 {cutoff} 前 · 对比前 7 日同时段"
     return f"广告异常复盘 · {result['report_date']} 对比前 7 日日均"
+
+
+def _review_cutoff(result):
+    hour = result.get("cutoff_hour")
+    return f"{hour:02d}:00" if type(hour) is int and 1 <= hour <= 24 else None
+
+
+def _review_comparison(result):
+    data = {"previous_window": result["previous_window"]}
+    if _review_cutoff(result):
+        data.update(cutoff_hour=result["cutoff_hour"], as_of=result.get("as_of"))
+    return data
 
 
 # ---------------------------------------------------------------- 08:30 lanes
@@ -532,7 +551,7 @@ def queue_morning_lane(db, settings, lane, *, now, runner=None):
     comparison = {}
     if lane == "review":
         affected = layout.affected_profiles
-        comparison["previous_window"] = result["previous_window"]
+        comparison = _review_comparison(result)
         if not ids:
             comparison.update(reason="NO_FINDINGS", message="本次复盘未列出可通知的异常活动。")
     _receipt(db, lane, "SUCCEEDED", now, day=day, outbox_ids=ids, cards=len(values), stores=affected,
@@ -697,7 +716,7 @@ def preview(settings, lane, *, now, db, runner=None, config=None):
         layout = _review_layout(result, directory, names, title)
         values, content = layout.cards, layout.workbook_text
         responsible = None
-        comparison = {"previous_window": result["previous_window"], "review_pages": layout.labels}
+        comparison = {**_review_comparison(result), "review_pages": layout.labels}
         affected = set(layout.affected_profiles)
     else:
         values = cards.report_cards(title, content, color=color)

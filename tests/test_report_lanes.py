@@ -388,6 +388,34 @@ def test_review_preview_and_excel_show_one_marketplace_day_and_its_baseline(sett
     assert "前 7 日基准日期（美西）：2026-11-15 ~ 2026-11-21" in strings
 
 
+def test_intraday_review_cutoff_is_visible_in_preview_cards_recipient_copy_and_excel(settings, session_factory):
+    now = SEND.replace(month=12, day=4)
+    result = {**lane_result("review"), "report_date": "2026-12-03", "window": ["2026-12-03"] * 2,
+              "previous_window": ["2026-11-26", "2026-12-02"], "cutoff_hour": 14,
+              "as_of": "2026-12-03T16:30:00-08:00"}
+    runner = runner_for({"review": result})
+    map_operators(settings, {"101": ("ou_op1", "运营甲"), "102": ("ou_op2", "运营乙")})
+    title = "广告异常复盘 · 2026-12-03 美西 14:00 前 · 对比前 7 日同时段"
+    with session_factory() as db:
+        values, info = lanes.preview(settings, "review", now=now, db=db, runner=runner)
+        assert values[0]["header"]["title"]["content"] == title
+        assert info["cutoff_hour"] == 14 and info["as_of"] == result["as_of"]
+        assert info["previous_window"] == ["2026-11-26", "2026-12-02"]
+        assert lanes.queue_morning_lane(db, settings, "review", now=now, runner=runner)["status"] == "QUEUED"
+        own = next(row for row in rows(db) if row.chat_id == "ou_op1")
+        assert own.payload["card"]["header"]["title"]["content"] == title
+        assert own.payload["delivery"]["profiles"] == ["101"]
+        assert "SP-Exact" not in repr(own.payload["card"])
+        own_book = next(row for row in rows(db, excel=True) if row.chat_id == "ou_op1")
+        strings = excel_strings(settings, own_book)
+        assert "广告异常复盘_2026-12-03" in own_book.payload["file"]["name"]
+        assert "数据截至（美西）：14:00 前" in strings
+        assert "前 7 日同时段基准日期（美西）：2026-11-26 ~ 2026-12-02" in strings
+        assert "SP-Exact" not in strings
+        receipt = db.scalar(select(SyncJob).where(SyncJob.job_type == "jx_review"))
+        assert receipt.metadata_json["cutoff_hour"] == 14 and receipt.metadata_json["as_of"] == result["as_of"]
+
+
 def test_scheduled_review_delivers_complete_long_note_and_scopes_its_continuations(settings, session_factory):
     from jx_alert.notifications.cards import card_fits
 

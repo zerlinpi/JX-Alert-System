@@ -47,7 +47,8 @@ const reviewNames = ["高爽", "皮泽霖", "复盘说明"];
 const reviewResult = { cards: reviewNames.map((name) => ({
   ...card, header: { template: "orange", title: { content: name } },
 })), text: "高爽\n投放 A\n皮泽霖\n投放 B\n复盘说明",
-  info: { ...doneResult.info, review_pages: reviewNames } };
+  info: { ...doneResult.info, review_pages: reviewNames, report_date: "2026-12-03",
+    cutoff_hour: 14, previous_window: ["2026-11-26", "2026-12-02"] } };
 const view = (id) => ({ job: id, ...jobs[id].state });
 // The Skills page as the server answers it: the official catalog with each Skill's state.
 let installedNewSkill = false;
@@ -324,6 +325,9 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
     && picker.labels[0].textContent.trim() === "选择运营"
     && [...picker.options].map((option) => option.textContent).join("、") === "高爽、皮泽霖、复盘说明"
     && picker.value === "0" && shown() === "高爽"]);
+  checks.push(["intraday review preview displays the source cutoff and same-hour baseline",
+    $("preview-info").textContent.includes("美西 2026-12-03 14:00 前")
+    && $("preview-info").textContent.includes("前 7 日同时段 2026-11-26 ~ 2026-12-02")]);
   picker.focus();
   picker.value = "1"; change(picker);
   checks.push(["switching operator replaces the visible card and keeps keyboard focus", shown() === "皮泽霖" && doc.activeElement === picker

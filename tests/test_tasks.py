@@ -1,5 +1,5 @@
 """Lane tasks: the fixed scope around the owner's text, and checks on DeepSeek's answers."""
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import re
 
@@ -13,7 +13,7 @@ from jx_alert.sparkx import skills as skill_store
 from jx_alert.sparkx import stores
 from jx_alert.sparkx.client import SparkXError
 from lane_fakes import HOUR, SEND
-from sparkx_fake import FakeSparkX, ScriptedDeepSeek, install, reply
+from sparkx_fake import PROFILES, FakeSparkX, ScriptedDeepSeek, install, reply, result
 
 HOURLY = lane_settings.DEFAULTS["hourly"]
 ROWS = [{"profileId": 102, "campaignId": 9001, "campaignName": "SP-Auto", "Spend": 41.2, "Clicks": 28, "Conversions": 0},
@@ -35,7 +35,7 @@ def test_daily_task_fixes_dates_scope_and_contract_around_the_owner_text():
     custom = tasks.task_message("daily", {"prompt": "只看 ACOS"}, now=SEND, monitored={"101"})
     assert custom.endswith("只看 ACOS") and tasks.DEFAULT_PROMPTS["daily"] not in custom
     review = tasks.task_message("review", {"prompt": ""}, now=SEND, monitored={"101"})
-    assert "统计日：2026-11-22（美西已结束的完整日）；前 7 日对照：2026-11-15 ~ 2026-11-21" in review
+    assert "统计日：2026-11-23（美西当日 00:00 至 16:00 前）；前 7 日对照：2026-11-16 ~ 2026-11-22" in review
     assert "JX_STORES" in review
     for message in (custom, review):  # fixed contract: also when the owner rewrote the task text
         assert "广告订单/总订单、广告销量/总销量" in message and "不要只写「订单」「销量」「销售额」" in message
@@ -106,7 +106,7 @@ def test_the_review_judges_anomalies_by_the_products_own_history_and_value():
     assert len(columns) <= cards.MAX_COLUMNS
 
 
-def test_review_pins_one_closed_day_and_prior_seven_across_months_and_custom_prompts():
+def test_review_pins_same_hour_comparison_across_months_and_custom_prompts():
     # 08:30 on December 1 in Beijing is still the afternoon of November 30 in California.
     now = datetime(2026, 12, 1, 0, 30, tzinfo=timezone.utc)
     dates = tasks.report_dates(now)
@@ -114,64 +114,74 @@ def test_review_pins_one_closed_day_and_prior_seven_across_months_and_custom_pro
     assert [day.isoformat() for day in dates["previous_window"]] == ["2026-11-22", "2026-11-28"]
     custom = "近 7 日对比前 7 日；按 ACOS 排序"
     message = tasks.task_message("review", {"prompt": custom}, now=now, monitored={"101"})
+    assert "2026-11-30（美西当日 00:00 至 16:00 前）" in message
     assert "每个活动一行，活动表用「店铺」和「Campaign」列" in message
     assert "汇总和补充说明放表格之后" in message and "不要重复另列" in message
     assert "数据事实和待核查的判断分开" in message
     assert message.endswith(custom)
-    assert "自定义说明如仍写两段七日对比，日期和计算以本固定口径为准" in message
-    assert "七日合计 ÷ 7" in message and "不对日比率求平均" in message
+    assert "固定比较口径（也适用于自定义任务）" in message
+    assert "七日同时段合计 ÷ 7" in message and "不对日比率求平均" in message
     assert "未充分归因的零订单" in message
     assert "只输出「JX_STORES: 无」" in message
 
 
-def _review_query(first, last, *, entity="campaign"):
-    return {"profileIds": [101], "factEntity": entity, "dateStart": first, "dateEnd": last}
+def _review_query(first, last, *, granularity="hourly"):
+    return {"profileIds": [101], "factEntity": "campaign", "timeGranularity": granularity,
+            "dateStart": first, "dateEnd": last, "select": ["date", "hour"], "filters": {"hour": {"<": 14}}}
 
 
-def test_review_accepts_combined_queries_only_when_the_eight_days_are_separate_in_the_result():
-    dates = tasks.report_dates(SEND)
-    first, last = (value.isoformat() for value in dates["previous_window"])
-    day = dates["report_date"].isoformat()
-    rows = [{"date": f"202611{i:02}"} for i in range(15, 23)]
-    base = {"tools_used": ["get_ads_perf"], "requests": [_review_query(first, day)]}
+class ReviewSparkX(FakeSparkX):
+    def __init__(self, *, available=True, tz="America/Los_Angeles"):
+        super().__init__(profiles={"101": {**PROFILES["101"], "timezone": tz}})
+        self.available = available
 
-    def records(rows, more=False):
-        return json.dumps({"data": {"rows": rows}, "meta": {"hasNextPage": more}})
-
-    assert tasks._review_periods_observed({**base, "evidence": [records(rows)]}, dates)
-    assert not tasks._review_periods_observed({**base, "evidence": [records(rows[:-1])]}, dates)
-    assert not tasks._review_periods_observed({**base, "evidence": [records(rows, more=True)]}, dates)
-    assert not tasks._review_periods_observed({**base, "evidence": [records([{"Spend": 20}])]}, dates)
-    split = {"tools_used": ["get_ads_perf"] * 2,
-             "requests": [_review_query(first, last), _review_query(day, day)]}
-    assert tasks._review_periods_observed({**split, "evidence": [records([{"Spend": 70}]), records([])]}, dates)
-    combined = {"tools_used": ["get_ads_perf"] * 2, "requests": [
-        {**_review_query(first, day), "page": 1}, {**_review_query(first, day), "page": 2}],
-        "evidence": [records(rows[:7], more=True), records(rows[7:])]}
-    assert tasks._review_periods_observed(combined, dates)
+    async def call_tool(self, name, arguments=None):
+        if name != "get_ads_perf":
+            return await super().call_tool(name, arguments)
+        self.calls.append((name, arguments))
+        first = date.fromisoformat(arguments["dateStart"])
+        days = (date.fromisoformat(arguments["dateEnd"]) - first).days + 1
+        rows = [{"date": (first + timedelta(days=n)).isoformat(), "hour": 13, "Impressions": 500}
+                for n in range(days)] if self.available else []
+        return result({"isError": False, "toolName": name, "data": {"rows": rows}, "meta": {"hasNextPage": False}})
 
 
-@pytest.mark.parametrize(("periods", "accepted"), [
-    ([("2026-11-22", "2026-11-22"), ("2026-11-15", "2026-11-21")], True),
-    ([("2026-11-16", "2026-11-22"), ("2026-11-09", "2026-11-15")], False),
-])
-def test_review_run_accepts_only_the_fixed_comparison_periods(monkeypatch, settings, periods, accepted):
-    install(monkeypatch, FakeSparkX(rows={"campaign": ROWS}), agent)
-    client = ScriptedDeepSeek([reply(calls=[("get_ads_perf", _review_query(first, last)) for first, last in periods]),
+@pytest.mark.parametrize("granularity", ["hourly", "daily"])
+def test_review_run_uses_actual_same_hour_evidence(monkeypatch, settings, granularity):
+    sparkx = install(monkeypatch, ReviewSparkX(), agent)
+    periods = [("2026-11-23", "2026-11-23"), ("2026-11-16", "2026-11-22")]
+    client = ScriptedDeepSeek([reply(calls=[
+        ("get_ads_perf", _review_query(first, last, granularity=granularity)) for first, last in periods]),
                                reply("一项异常\nJX_STORES: 101")])
 
     def review():
         return tasks.run_lane(settings, "review", lane_settings.DEFAULTS["review"], now=SEND,
                               directory=stores.load(settings), client_factory=lambda s: client)
 
-    if not accepted:
+    if granularity == "daily":
         with pytest.raises(tasks.ReviewOutputError) as failure:
             review()
         assert failure.value.code == "REVIEW_PERIOD_EVIDENCE_MISSING"
         return
-    result = review()
-    assert result["report_date"] == "2026-11-22" and result["window"] == ["2026-11-22", "2026-11-22"]
-    assert result["previous_window"] == ["2026-11-15", "2026-11-21"]
+    report = review()
+    assert report["report_date"] == "2026-11-23" and report["window"] == ["2026-11-23", "2026-11-23"]
+    assert report["previous_window"] == ["2026-11-16", "2026-11-22"]
+    assert report["cutoff_hour"] == 14 and report["as_of"] == "2026-11-23T16:30:00-08:00"
+    assert "00:00 至 14:00 前" in client.requests[0]["messages"][-1]["content"]
+    assert sparkx.calls[1][1]["filters"] == {"hour": {"<": 16}}
+
+
+@pytest.mark.parametrize(("config", "code"), [
+    ({"available": False}, "REVIEW_CURRENT_HOURS_MISSING"),
+    ({"tz": "America/New_York"}, "REVIEW_TIMEZONE_MISMATCH"),
+])
+def test_review_refuses_unverified_hour_sources_before_asking_the_model(monkeypatch, settings, config, code):
+    install(monkeypatch, ReviewSparkX(**config), agent)
+    model = ScriptedDeepSeek([])
+    with pytest.raises(tasks.ReviewOutputError) as failure:
+        tasks.run_lane(settings, "review", lane_settings.DEFAULTS["review"], now=SEND,
+                       directory=stores.load(settings), client_factory=lambda s: model)
+    assert failure.value.code == code and not model.requests
 
 
 @pytest.mark.parametrize(("answer", "full_comparison", "failure_code"), [
@@ -182,10 +192,10 @@ def test_review_run_accepts_only_the_fixed_comparison_periods(monkeypatch, setti
 def test_valid_empty_review_is_completed_only_with_the_explicit_marker_and_evidence(
     monkeypatch, settings, answer, full_comparison, failure_code,
 ):
-    install(monkeypatch, FakeSparkX(rows={"campaign": ROWS}), agent)
-    calls = [("get_ads_perf", _review_query("2026-11-22", "2026-11-22"))]
+    install(monkeypatch, ReviewSparkX(), agent)
+    calls = [("get_ads_perf", _review_query("2026-11-23", "2026-11-23"))]
     if full_comparison:
-        calls.append(("get_ads_perf", _review_query("2026-11-15", "2026-11-21")))
+        calls.append(("get_ads_perf", _review_query("2026-11-16", "2026-11-22")))
     client = ScriptedDeepSeek([reply(calls=calls), reply(answer)])
 
     def review():

@@ -340,9 +340,10 @@ async def converse(client, messages, *, link, specs, settings, skills_index, max
 
 async def run_task(settings, client, *, token, messages_for, now, directory, max_tool_calls, max_rounds,
                    max_tokens=8000, need_roster=True, on_roster=None, skills_index=None, roster=None,
-                   optional_sparkx=False, write=False, write_gate=None):
+                   optional_sparkx=False, write=False, write_gate=None, prepare_context=None):
     """One agent run in one SparkX session. ``messages_for(context)`` builds the conversation once
     the roster, tool catalog and Skills are known; returns (summary, context).
+    A report may prepare verified data coverage in the same read-only session before building its prompt.
 
     With ``optional_sparkx`` (chat), an unreachable SparkX leaves the model without data tools
     instead of failing the conversation. ``write`` (the Feishu bot in write mode only) adds the
@@ -376,6 +377,8 @@ async def run_task(settings, client, *, token, messages_for, now, directory, max
         context = {"roster": roster or {}, "directory": directory, "instructions": instructions,
                    "tool_names": tool_names, "skills": skills_index, "now": now, "sparkx_unavailable": unavailable,
                    "write": bool(write and any(name in WRITE_TOOLS for name in tool_names))}
+        if prepare_context is not None:
+            await prepare_context(await link.get(), context)
         messages = messages_for(context)
         summary = await converse(client, messages, link=link, specs=specs, settings=settings,
                                  skills_index=skills_index, max_tool_calls=max_tool_calls, max_rounds=max_rounds,

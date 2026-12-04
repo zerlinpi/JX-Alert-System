@@ -14,7 +14,7 @@ import re
 
 from jx_alert.ai import agent
 from jx_alert.ai.deepseek import DeepSeekError
-from jx_alert.reports import coverage, figures
+from jx_alert.reports import coverage, figures, intraday
 from jx_alert.sparkx import skills as skill_store
 from jx_alert.sparkx import stores as directory_module
 from jx_alert.sparkx.client import SparkXError, run
@@ -51,8 +51,8 @@ DEFAULT_PROMPTS = {
 3. **有花费店铺明细**：表格「店铺 | 广告花费 | ACOS | TACOS | CPC | ROAS | CVR | 广告销售额 | 总销售额 | 广告订单 | 总订单 | 广告销量 | 总销量 | 花费日环比 | 运营」，按广告花费从高到低，只列当日有广告花费的店铺；表格下方不写说明或店铺名单。
 4. **须知**：2–4 条编号短评，每条一两句话、不超过 60 字，先下结论再给关键数字：花费是否集中、ACOS 明显偏高的店铺、有广告花费但没有广告订单的店铺、整体效率的变化。没有发现的问题不写（不写「无」）；不写数据缺失、未更新、暂定值或币种之类的说明。
 订单和销量写整数，百分比保留一位小数，CPC 写两位小数的金额，ROAS 保留两位小数。""",
-    "review": """判定方法：先按 campaign 对比统计日与该活动前 7 日的水平，再结合主推产品的价值和类型判断严重程度。
-- 主推产品：只对候选 campaign 查（不扫全店）。用 factEntity=productAd、select campaign.campaignId_ 和 productAd.asin_，取每个候选 campaign 在统计日花费最多的 ASIN；再查这些 ASIN 在前 7 日之前的 30 天的广告花费、广告销售额、广告订单、点击，以及售价 asin.asinPrice_、类目 asin.asinCategoryInfo_、SP 上线日 asin.asinOpenDate_。
+    "review": """判定方法：先按 campaign 对比统计日已到达的小时与该活动前 7 日同时段，再结合主推产品的价值和类型判断严重程度。
+- 主推产品：只对候选 campaign 查（不扫全店）。用日粒度 factEntity=productAd、select campaign.campaignId_ 和 productAd.asin_，取每个候选 campaign 最近完整美西日报日花费最多的 ASIN作为历史参考；再查这些 ASIN 在前 7 日之前的 30 天的广告花费、广告销售额、广告订单、点击，以及售价 asin.asinPrice_、类目 asin.asinCategoryInfo_、SP 上线日 asin.asinOpenDate_。
 - 产品价值：客单价 = 产品历史期广告销售额 ÷ 广告订单（没有广告订单时用售价）。单笔允许花费 T = 客单价 × 目标 ACOS；没有给定目标 ACOS 时用该店近 30 天的 ACOS（Skill 规则）。
 - 产品历史：30 天产品历史用于判断产品价值、预期转化和建议出价。CVR = 广告订单 ÷ 点击，ACOS = 广告花费 ÷ 广告销售额，CPA = 广告花费 ÷ 广告订单。广告订单少于 3 单时，仅用 T 作产品层面的判断，标注「样本不足」。
 - 产品类型：SP 上线不足 90 天的新品、客单价 ≥ $150 的高客单产品转化慢、单量少，照常按 T 判断，但标注「新品期」「高客单」并把严重程度降一级；季节性明显的类目注明。
@@ -120,14 +120,18 @@ def _stores_line(lane):
 TASK_LABEL = "JX 任务要求（第二优先级：在不违背 SparkX 返回数据和官方 Skill 要求的前提下照做）："
 
 _REVIEW_PERIOD_RULES = (
-    "固定比较口径（也适用于自定义任务）：当日只取上面的统计日。前 7 日不含统计日，比较同一店铺或活动的可比数据。"
-    "自定义说明如仍写两段七日对比，日期和计算以本固定口径为准。"
-    "查询 campaign 时分开取当日和前 7 日，或在同一查询中返回日期字段，按日期逐行分开计算。"
-    "前 7 日花费、点击、曝光、广告订单、广告销量和广告销售额的日均值 = 对应七日合计 ÷ 7。"
+    "固定比较口径（也适用于自定义任务）：只对比同一店铺或活动的美西当日已到达小时与前 7 日日均同时段。"
+    "统计日与前 7 日分成两个查询。小时数据每次最多 7 个自然日。"
+    "先用两次 get_ads_perf（factEntity=campaign、timeGranularity=hourly、select=[date,hour]）"
+    "核对统计日和前 7 日同时段均有来源行，按上面的 hour 筛选，使用同一批已授权店铺。"
+    "随后对候选 campaign 查询同口径的花费、点击、曝光等指标，仍须使用 timeGranularity=hourly 和同一 hour 筛选。"
+    "候选聚合可省略 select 的 hour 字段以节省返回行，保留 campaign ID。"
+    "表头如写「前7日日均」，含义为每天 00:00 到同一截止小时的日均，不能用整日数据或昨日日报替代。"
+    "前 7 日花费、点击、曝光、广告订单、广告销量和广告销售额的日均值 = 对应七日同时段合计 ÷ 7。"
     "当日和前 7 日 ACOS、CVR、CPC、ROAS 分别用各期间合计分子 ÷ 合计分母重算，不对日比率求平均；"
     "ACOS、CVR 的差异用百分点。"
     "前 7 日数据缺失、分页不完整或分母为零时，对应对照写「—」，没有证据的比较和异常不输出。"
-    "不要凭未充分归因的零订单或零广告销售额判定浪费或效率恶化。"
+    "订单和销售额归因会延迟。不要凭未充分归因的零订单、零广告销售额或单一转化率下降判定浪费、效率恶化或给出调整出价建议。"
     "更早的 30 天产品历史只用于校准 T、产品历史转化能力和建议，不替代同一对象前 7 日的对照。"
 )
 
@@ -144,7 +148,7 @@ _REVIEW_LAYOUT_RULES = (
 )
 
 
-def task_message(lane, config, *, now, monitored, alerted=()):
+def task_message(lane, config, *, now, monitored, alerted=(), review_window=None):
     """The user message of one scheduled run: fixed scope and contract + the owner's task text."""
     dates = report_dates(now)
     if lane == "daily":
@@ -153,9 +157,13 @@ def task_message(lane, config, *, now, monitored, alerted=()):
                 + _scope(monitored) + "\n" + _OUTPUT + "\n" + _stores_line(lane) + "\n\n" + TASK_LABEL + "\n"
                 + prompt_text(lane, config))
     if lane == "review":
+        dates = review_window or intraday.review_dates(now)
         p0, p1 = dates["previous_window"]
+        cutoff = dates["cutoff_hour"]
         return ("【定时任务 · 08:30 广告异常复盘】\n"
-                f"统计日：{dates['report_date']}（美西已结束的完整日）；前 7 日对照：{p0} ~ {p1}（美西日期）。\n"
+                f"统计日：{dates['report_date']}（美西当日 00:00 至 {cutoff:02d}:00 前）；"
+                f"前 7 日对照：{p0} ~ {p1}（每日同一时段）。"
+                f'两段小时查询都使用 filters 中的 "hour": {{"<": {cutoff}}}。\n'
                 + _REVIEW_PERIOD_RULES + "\n" + _REVIEW_LAYOUT_RULES + "\n" + _scope(monitored) + "\n"
                 + _OUTPUT + "\n" + _stores_line(lane)
                 + "\n\n" + TASK_LABEL + "\n"
@@ -309,43 +317,6 @@ def settle_daily(text, summary, *, monitored, roster, dates):
                           previous=dates["previous_date"])
 
 
-def _review_periods_observed(summary, dates):
-    """Verify that SparkX returned campaign observations for the fixed periods."""
-    day = dates["report_date"]
-    first, last = dates["previous_window"]
-    required = {day - timedelta(days=offset) for offset in range(8)}
-    observed = set()
-    pages = {}
-    calls = zip(summary.get("tools_used") or (), summary.get("requests") or (), summary.get("evidence") or ())
-    for tool, arguments, text in calls:
-        if tool != coverage.TOOL or not isinstance(arguments, dict) or arguments.get("factEntity") != "campaign":
-            continue
-        start, end = coverage._day(arguments.get("dateStart")), coverage._day(arguments.get("dateEnd"))
-        if start is None or end is None or not first <= start <= end <= day:
-            continue
-        rows, complete = coverage._result(text)
-        if rows is None:
-            continue
-        by_day = {coverage._day(row["date"]) for row in rows if row.get("date") is not None}
-        if any(on is None or not start <= on <= end for on in by_day):
-            continue
-        scope = json.dumps({key: value for key, value in arguments.items()
-                            if key not in {"page", "pageSize", "userContext"}}, sort_keys=True)
-        scope_days = pages.setdefault(scope, set())
-        scope_days.update(by_day)
-        if not complete:
-            continue
-        if start == end:
-            observed.add(start)
-        elif (start, end) == (first, last) and not scope_days:
-            observed.update(required - {day})
-        else:
-            observed.update(scope_days)
-        if required <= observed:
-            return True
-    return False
-
-
 def run_lane(settings, lane, config, *, now, directory, alerted=frozenset(), on_roster=None, token=None,
              client_factory=None):
     """One scheduled (or preview) run: DeepSeek queries SparkX and writes the lane's content.
@@ -363,27 +334,48 @@ def run_lane(settings, lane, config, *, now, directory, alerted=frozenset(), on_
     limits = LIMITS[lane]
     state = {}
 
-    def messages_for(context):
+    def monitored_profiles(context):
         roster = context["roster"]
         monitored = {key for key in roster if directory_module.monitored(directory, key)}
         if not monitored:
             raise SparkXError("SPARKX_NO_PROFILES", 409)
+        return monitored
+
+    async def prepare_review(session, context):
+        monitored = monitored_profiles(context)
+        if any(context["roster"][key].get("timezone") != agent.MARKETPLACE.key for key in monitored):
+            raise ReviewOutputError("REVIEW_TIMEZONE_MISMATCH", "监控店铺的源小时数据时区未统一为美西，无法核对同时段。")
+        if coverage.TOOL not in context["tool_names"]:
+            raise SparkXError("SPARKX_TOOLS_UNAVAILABLE", 409)
+        dates = intraday.review_dates(now)
+        try:
+            dates["cutoff_hour"] = await intraday.confirm_cutoff(session, dates, monitored)
+        except intraday.NoHourlyData:
+            raise ReviewOutputError("REVIEW_CURRENT_HOURS_MISSING", "SparkX 尚未返回可核对的美西当日整点数据。") from None
+        state["review_window"] = dates
+
+    def messages_for(context):
+        roster = context["roster"]
+        monitored = monitored_profiles(context)
         state["monitored"] = monitored
         system = agent.system_prompt(now=now, tool_names=context["tool_names"], skills_index=context["skills"],
                                      roster=roster, directory=directory, instructions=context["instructions"],
                                      only_monitored=True)
         return [{"role": "system", "content": system},
                 {"role": "user", "content": task_message(lane, config, now=now, monitored=monitored,
-                                                         alerted=alerted)}]
+                                                         alerted=alerted, review_window=state.get("review_window"))}]
 
     async def conversation():
         return await agent.run_task(settings, client, token=token, messages_for=messages_for, now=now,
                                     directory=directory, max_tool_calls=limits["calls"],
                                     max_rounds=limits["rounds"], max_tokens=limits["tokens"],
-                                    on_roster=on_roster, skills_index=index)
+                                    on_roster=on_roster, skills_index=index,
+                                    prepare_context=prepare_review if lane == "review" else None)
 
-    summary, context = run(conversation, total_timeout=limits["timeout"], passthrough=(DeepSeekError,))
+    summary, context = run(conversation, total_timeout=limits["timeout"], passthrough=(DeepSeekError, ReviewOutputError))
     monitored = state["monitored"]
+    if lane == "review":
+        summary["sparkx_calls"] += 1  # The initial hourly coverage check used the same SparkX session.
     result = {"summary": _strip(summary), "profiles": sorted(monitored, key=int), "roster": context["roster"],
               "skills": (index or {}).get("release")}
     if lane == "hourly":
@@ -399,9 +391,9 @@ def run_lane(settings, lane, config, *, now, directory, alerted=frozenset(), on_
             _LOG.info("Hourly monitor dropped %d untraceable or inconsistent finding(s)", dropped)
         return result
     text, stores = split_stores(summary["content"], monitored)
-    dates = report_dates(now)
-    if lane == "review" and not _review_periods_observed(summary, dates):
-        raise ReviewOutputError("REVIEW_PERIOD_EVIDENCE_MISSING", "缺少可核验的统计日或前 7 日广告活动数据，未生成复盘。")
+    dates = state["review_window"] if lane == "review" else report_dates(now)
+    if lane == "review" and not intraday.periods_observed(summary, dates, monitored=monitored):
+        raise ReviewOutputError("REVIEW_PERIOD_EVIDENCE_MISSING", "缺少可核验的当日小时或前 7 日同时段数据，未生成复盘。")
     stopped = []
     if lane == "daily" and text:
         text, stopped = settle_daily(text, summary, monitored=monitored, roster=context["roster"], dates=dates)
@@ -419,6 +411,7 @@ def run_lane(settings, lane, config, *, now, directory, alerted=frozenset(), on_
                   window=[value.isoformat() for value in dates["window"]])
     if lane == "review":
         result["previous_window"] = [value.isoformat() for value in dates["previous_window"]]
+        result.update(cutoff_hour=dates["cutoff_hour"], as_of=dates["as_of"].isoformat())
     return result
 
 

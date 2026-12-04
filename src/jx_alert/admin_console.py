@@ -378,7 +378,8 @@ class OwnerConsole:
                     delivery["missing_attachments"] = missing_attachments
                 result[lane] = {"status": job.status, "at": _iso(job.started_at), "error": meta.get("error"),
                                 "queued": len(ids), "delivery": delivery,
-                                "report_date": meta.get("report_date"), "findings": meta.get("findings"),
+                                "report_date": meta.get("report_date"), "cutoff_hour": meta.get("cutoff_hour"),
+                                "findings": meta.get("findings"),
                                 "sparkx_calls": meta.get("sparkx_calls"), "message": message,
                                 "reason": meta.get("reason"), "tokens": usage.get("total_tokens"),
                                 "model": meta.get("model")}
