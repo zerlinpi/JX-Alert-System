@@ -7,7 +7,7 @@ fixed here. The daily report and the review come back as Markdown and are shown
 as Feishu tables; the hourly monitor returns JSON rows so that each campaign and
 category is alerted once per day and every row can be traced to a SparkX result.
 """
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import re
@@ -123,7 +123,8 @@ _REVIEW_PERIOD_RULES = (
     "固定比较口径（也适用于自定义任务）：只对比同一店铺或活动的美西当日已到达小时与前 7 日日均同时段。"
     "统计日与前 7 日分成两个查询。小时数据每次最多 7 个自然日。"
     "先用两次 get_ads_perf（factEntity=campaign、timeGranularity=hourly、select=[date,hour]）"
-    "核对统计日和前 7 日同时段均有来源行，按上面的 hour 筛选，使用同一批已授权店铺。"
+    "核对统计日和前 7 日每天从午夜至截止小时的整点均有返回，按上面的 hour 筛选，使用同一批已授权店铺。"
+    "这里验证的是监控店铺合计的小时覆盖；单店或活动没有来源行时不能据此当成零。"
     "随后对候选 campaign 查询同口径的花费、点击、曝光等指标，仍须使用 timeGranularity=hourly 和同一 hour 筛选。"
     "候选聚合可省略 select 的 hour 字段以节省返回行，保留 campaign ID。"
     "表头如写「前7日日均」，含义为每天 00:00 到同一截止小时的日均，不能用整日数据或昨日日报替代。"
@@ -350,8 +351,11 @@ def run_lane(settings, lane, config, *, now, directory, alerted=frozenset(), on_
         dates = intraday.review_dates(now)
         try:
             dates["cutoff_hour"] = await intraday.confirm_cutoff(session, dates, monitored)
-        except intraday.NoHourlyData:
-            raise ReviewOutputError("REVIEW_CURRENT_HOURS_MISSING", "SparkX 尚未返回可核对的美西当日整点数据。") from None
+        except intraday.NoComparisonHours as error:
+            raise ReviewOutputError("REVIEW_PERIOD_EVIDENCE_MISSING", str(error)) from None
+        except intraday.NoHourlyData as error:
+            raise ReviewOutputError("REVIEW_CURRENT_HOURS_MISSING", str(error)) from None
+        dates["hours_checked_at"] = datetime.now(timezone.utc).isoformat()
         state["review_window"] = dates
 
     def messages_for(context):
@@ -375,7 +379,7 @@ def run_lane(settings, lane, config, *, now, directory, alerted=frozenset(), on_
     summary, context = run(conversation, total_timeout=limits["timeout"], passthrough=(DeepSeekError, ReviewOutputError))
     monitored = state["monitored"]
     if lane == "review":
-        summary["sparkx_calls"] += 1  # The initial hourly coverage check used the same SparkX session.
+        summary["sparkx_calls"] += 2  # Current and reference hourly probes run before the model.
     result = {"summary": _strip(summary), "profiles": sorted(monitored, key=int), "roster": context["roster"],
               "skills": (index or {}).get("release")}
     if lane == "hourly":
@@ -411,7 +415,8 @@ def run_lane(settings, lane, config, *, now, directory, alerted=frozenset(), on_
                   window=[value.isoformat() for value in dates["window"]])
     if lane == "review":
         result["previous_window"] = [value.isoformat() for value in dates["previous_window"]]
-        result.update(cutoff_hour=dates["cutoff_hour"], as_of=dates["as_of"].isoformat())
+        result.update(cutoff_hour=dates["cutoff_hour"], as_of=dates["as_of"].isoformat(),
+                      hours_checked_at=dates["hours_checked_at"])
     return result
 
 

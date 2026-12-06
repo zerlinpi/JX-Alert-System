@@ -131,9 +131,9 @@ def _review_query(first, last, *, granularity="hourly"):
 
 
 class ReviewSparkX(FakeSparkX):
-    def __init__(self, *, available=True, tz="America/Los_Angeles"):
+    def __init__(self, *, available=True, baseline=True, tz="America/Los_Angeles"):
         super().__init__(profiles={"101": {**PROFILES["101"], "timezone": tz}})
-        self.available = available
+        self.available, self.baseline = available, baseline
 
     async def call_tool(self, name, arguments=None):
         if name != "get_ads_perf":
@@ -141,8 +141,8 @@ class ReviewSparkX(FakeSparkX):
         self.calls.append((name, arguments))
         first = date.fromisoformat(arguments["dateStart"])
         days = (date.fromisoformat(arguments["dateEnd"]) - first).days + 1
-        rows = [{"date": (first + timedelta(days=n)).isoformat(), "hour": 13, "Impressions": 500}
-                for n in range(days)] if self.available else []
+        rows = [{"date": (first + timedelta(days=n)).isoformat(), "hour": hour, "Impressions": 500}
+                for n in range(days) for hour in range(14)] if self.available and (days == 1 or self.baseline) else []
         return result({"isError": False, "toolName": name, "data": {"rows": rows}, "meta": {"hasNextPage": False}})
 
 
@@ -163,16 +163,22 @@ def test_review_run_uses_actual_same_hour_evidence(monkeypatch, settings, granul
             review()
         assert failure.value.code == "REVIEW_PERIOD_EVIDENCE_MISSING"
         return
+    started = datetime.now(timezone.utc)
     report = review()
+    checked = datetime.fromisoformat(report["hours_checked_at"])
+    assert checked.utcoffset() == timedelta(0) and started <= checked <= datetime.now(timezone.utc)
     assert report["report_date"] == "2026-11-23" and report["window"] == ["2026-11-23", "2026-11-23"]
     assert report["previous_window"] == ["2026-11-16", "2026-11-22"]
     assert report["cutoff_hour"] == 14 and report["as_of"] == "2026-11-23T16:30:00-08:00"
     assert "00:00 至 14:00 前" in client.requests[0]["messages"][-1]["content"]
     assert sparkx.calls[1][1]["filters"] == {"hour": {"<": 16}}
+    assert sparkx.calls[2][1]["filters"] == {"hour": {"<": 14}}
+    assert report["summary"]["sparkx_calls"] == 4  # Two system probes and two model queries.
 
 
 @pytest.mark.parametrize(("config", "code"), [
     ({"available": False}, "REVIEW_CURRENT_HOURS_MISSING"),
+    ({"baseline": False}, "REVIEW_PERIOD_EVIDENCE_MISSING"),
     ({"tz": "America/New_York"}, "REVIEW_TIMEZONE_MISMATCH"),
 ])
 def test_review_refuses_unverified_hour_sources_before_asking_the_model(monkeypatch, settings, config, code):

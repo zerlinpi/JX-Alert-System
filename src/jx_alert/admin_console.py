@@ -379,6 +379,7 @@ class OwnerConsole:
                 result[lane] = {"status": job.status, "at": _iso(job.started_at), "error": meta.get("error"),
                                 "queued": len(ids), "delivery": delivery,
                                 "report_date": meta.get("report_date"), "cutoff_hour": meta.get("cutoff_hour"),
+                                "hours_checked_at": meta.get("hours_checked_at"),
                                 "findings": meta.get("findings"),
                                 "sparkx_calls": meta.get("sparkx_calls"), "message": message,
                                 "reason": meta.get("reason"), "tokens": usage.get("total_tokens"),
@@ -558,6 +559,8 @@ class OwnerConsole:
                 raise ConsoleError(exc.message, 409 if exc.status_code == 409 else 502) from None
             except DeepSeekError as exc:
                 raise ConsoleError(f"DeepSeek：{exc}", 502) from None
+            except lane_tasks.ReviewOutputError as exc:
+                raise ConsoleError(str(exc), 409) from None
             except ValueError:
                 raise ConsoleError("DeepSeek 的输出不符合约定格式，请重试或调整任务说明。", 502) from None
             db.commit()

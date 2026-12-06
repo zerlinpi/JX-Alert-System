@@ -1,9 +1,11 @@
 """Scheduler jobs: lanes run independently and just-queued rows are sent at once."""
+from contextlib import contextmanager
 from datetime import timedelta
+from types import SimpleNamespace
 
 from jx_alert import scheduler
 from jx_alert.notifications import worker
-from jx_alert.reports import tasks
+from jx_alert.reports import lanes, tasks
 from jx_alert.storage import db as storage_db
 from lane_fakes import HOUR, SEND, runner_for
 from test_report_lanes import enable
@@ -32,15 +34,74 @@ def test_morning_job_runs_both_lanes_and_sends_what_it_queued(monkeypatch, setti
     scheduler.morning_job(now=SEND - timedelta(minutes=5))
     assert lanes_seen == [] and sent == []
     scheduler.morning_job(now=SEND)
-    assert lanes_seen == ["daily", "review"] and len(sent) == 2
+    assert lanes_seen == ["review", "daily"] and len(sent) == 2
     scheduler.morning_job(now=SEND + timedelta(minutes=5))
-    assert lanes_seen == ["daily", "review"]  # already complete for today
+    assert lanes_seen == ["review", "daily"]  # already complete for today
 
 
 def test_one_failing_lane_does_not_stop_the_other(monkeypatch, settings, session_factory):
-    lanes_seen, sent = wire(monkeypatch, settings, session_factory, failing={"daily"})
-    scheduler.morning_job(now=SEND)  # daily raises KeyError inside DeepSeek's stand-in
-    assert lanes_seen == ["daily", "review"] and len(sent) == 1
+    lanes_seen, sent = wire(monkeypatch, settings, session_factory, failing={"review"})
+    scheduler.morning_job(now=SEND)
+    assert lanes_seen == ["review", "daily"] and len(sent) == 1
+
+
+def test_serial_recovery_rechecks_the_clock_before_the_second_lane(monkeypatch, settings, session_factory):
+    lanes_seen, sent = wire(monkeypatch, settings, session_factory)
+    moments = iter((SEND, SEND + timedelta(minutes=91)))
+    monkeypatch.setattr(scheduler, "datetime", SimpleNamespace(now=lambda tz: next(moments)))
+    scheduler.morning_job()
+    assert lanes_seen == ["review"] and len(sent) == 1
+
+
+def test_mariadb_schedules_review_separately_from_daily_and_hourly(monkeypatch, settings):
+    jobs, executors = {}, {}
+
+    def capture(**config):
+        executors.update(config["executors"])
+        return SimpleNamespace(add_job=lambda fn, trigger, **kw: jobs.update({kw["id"]: (fn, trigger, kw)}),
+                               start=lambda: None)
+
+    monkeypatch.setattr(storage_db, "engine", SimpleNamespace(dialect=SimpleNamespace(name="mysql")))
+    monkeypatch.setattr(scheduler, "get_settings", lambda: settings.model_copy(update={"scheduler_enabled": True}))
+    monkeypatch.setattr(scheduler, "init_db", lambda: None)
+    monkeypatch.setattr(scheduler, "BlockingScheduler", capture)
+    scheduler.main()
+    for key, lane, executor in (("morning", "daily", "sparkx"), ("review", "review", "review")):
+        fn, cron, options = jobs[key]
+        assert fn is scheduler.morning_job and options["kwargs"] == {"lane": lane}
+        assert cron.get_next_fire_time(None, SEND - timedelta(minutes=1)) == SEND
+        assert options["executor"] == executor and options["max_instances"] == 1
+        _, interval, recovery = jobs[key + "_recovery"]
+        assert interval.interval == timedelta(minutes=5) and recovery["kwargs"] == options["kwargs"]
+        assert recovery["executor"] == executor and recovery["max_instances"] == 1
+    assert executors["review"] is not executors[jobs["hourly"][2]["executor"]]
+
+
+def test_roster_snapshot_is_committed_under_its_own_short_lock(monkeypatch, session_factory):
+    from jx_alert.sparkx import stores
+    from jx_alert.storage.job_lock import JobAlreadyRunning
+
+    bound = SimpleNamespace(dialect=SimpleNamespace(name="mariadb"))
+    report_session = SimpleNamespace(get_bind=lambda: SimpleNamespace(engine=bound))
+    calls = []
+
+    @contextmanager
+    def lock(engine, name, *, pin_connection):
+        assert engine is bound and name == "jx_roster" and pin_connection
+        calls.append(name)
+        if len(calls) == 2:
+            raise JobAlreadyRunning()
+        with session_factory.engine.connect() as connection:
+            yield connection
+
+    monkeypatch.setattr(lanes, "database_job_lock", lock)
+    stores_seen = {"101": {"name": "A"}}
+    remember = lanes._remember(report_session, SEND)
+    remember(stores_seen)
+    remember({"102": {"name": "B"}})
+    with session_factory() as reader:
+        assert stores.latest_roster(reader)[0] == stores_seen
+    assert len(calls) == 2
 
 
 def test_hourly_job(monkeypatch, settings, session_factory):
@@ -51,7 +112,6 @@ def test_hourly_job(monkeypatch, settings, session_factory):
 
 
 def test_official_catalog_sync_runs_on_startup_and_hourly(monkeypatch, settings):
-    from types import SimpleNamespace
     from jx_alert.sparkx import skills
 
     jobs, calls = {}, []

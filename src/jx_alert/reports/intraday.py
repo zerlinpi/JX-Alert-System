@@ -1,5 +1,6 @@
 """The morning review uses a fixed local-time cutoff and SparkX hourly evidence."""
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 import json
 from zoneinfo import ZoneInfo
 
@@ -13,6 +14,10 @@ MORNING = time(8, 30)
 
 class NoHourlyData(ValueError):
     """SparkX could not confirm an available completed hourly bucket."""
+
+
+class NoComparisonHours(NoHourlyData):
+    """At least one reference date has no comparable hours from local midnight."""
 
 
 def review_dates(now):
@@ -34,7 +39,17 @@ def _hour(value):
     return value if type(value) is int and 0 <= value < 24 else None
 
 
-def _read_buckets(rows, start, end, cutoff):
+def _valid_count(value):
+    if type(value) not in (int, float, str):
+        return False
+    try:
+        count = Decimal(str(value))
+    except InvalidOperation:
+        return False
+    return count.is_finite() and count >= 0 and count == count.to_integral_value()
+
+
+def _read_buckets(rows, start, end, cutoff, *, require_impressions=False):
     buckets = set()
     for row in rows:
         if not isinstance(row, dict):
@@ -42,20 +57,32 @@ def _read_buckets(rows, start, end, cutoff):
         day, hour = coverage._day(row.get("date")), _hour(row.get("hour"))
         if day is None or not start <= day <= end or hour is None or hour >= cutoff:
             return None
+        if require_impressions and not _valid_count(row.get("Impressions")):
+            continue
         buckets.add((day, hour))
     return buckets
 
 
-async def confirm_cutoff(session, dates, monitored):
-    """Read only returned current-day hours below the latest elapsed whole hour."""
-    day, cutoff = dates["report_date"], dates["cutoff_hour"]
-    profiles = sorted({int(pid) for value in monitored if (pid := client.pid(value)) is not None})
-    if not profiles or cutoff == 0:
-        raise NoHourlyData("没有可核验的已结束小时时段。")
+def _continuous_cutoff(buckets, start, end, cutoff):
+    """First missing local hour across these dates, ignoring a skipped DST hour."""
+    for offset in range((end - start).days + 1):
+        day = start + timedelta(days=offset)
+        for hour in range(cutoff):
+            if (day, hour) in buckets:
+                continue
+            local = datetime.combine(day, time(hour), PACIFIC)
+            if local.astimezone(timezone.utc).astimezone(PACIFIC).hour == hour:
+                cutoff = hour
+                break
+    return cutoff
+
+
+async def _probe(session, profiles, start, end, cutoff):
+    # With date and hour alone there are at most 7 * 24 rows, within a single page.
     result = await client.call(session, coverage.TOOL, {
-        "userContext": "08:30 广告异常复盘，核对当日实际可用的完整小时",
+        "userContext": "08:30 广告异常复盘，核对从美西午夜起连续返回的小时",
         "factEntity": "campaign", "timeGranularity": "hourly",
-        "dateStart": day.isoformat(), "dateEnd": day.isoformat(),
+        "dateStart": start.isoformat(), "dateEnd": end.isoformat(),
         "profileIds": profiles, "select": ["date", "hour"],
         "metrics": ["Impressions"], "filters": {"hour": {"<": cutoff}},
         "page": 1, "pageSize": 200,
@@ -63,10 +90,25 @@ async def confirm_cutoff(session, dates, monitored):
     data, meta = result.get("data"), result.get("meta")
     rows = data.get("rows") if isinstance(data, dict) else None
     complete = not (isinstance(meta, dict) and meta.get("hasNextPage") is True)
-    buckets = _read_buckets(rows, day, day, cutoff) if isinstance(rows, list) and complete else None
-    if not buckets:
-        raise NoHourlyData("SparkX 尚未返回可核验的当日小时数据。")
-    return max(hour for _, hour in buckets) + 1
+    buckets = (_read_buckets(rows, start, end, cutoff, require_impressions=True)
+               if isinstance(rows, list) and complete else None)
+    return _continuous_cutoff(buckets, start, end, cutoff) if buckets else 0
+
+
+async def confirm_cutoff(session, dates, monitored):
+    """Find the common continuous window using the monitored profiles' aggregate hourly rows."""
+    day, cutoff = dates["report_date"], dates["cutoff_hour"]
+    profiles = sorted({int(pid) for value in monitored if (pid := client.pid(value)) is not None})
+    if not profiles or cutoff == 0:
+        raise NoHourlyData("没有可核验的已结束小时时段。")
+    current = await _probe(session, profiles, day, day, cutoff)
+    if not current:
+        raise NoHourlyData("SparkX 尚未返回从美西当日午夜起可核验的整点数据。")
+    first, last = dates["previous_window"]
+    common = await _probe(session, profiles, first, last, current)
+    if not common:
+        raise NoComparisonHours("SparkX 前七日缺少从美西午夜起可核验的共同整点数据。")
+    return common
 
 
 def periods_observed(summary, dates, *, monitored=None):
@@ -74,7 +116,6 @@ def periods_observed(summary, dates, *, monitored=None):
     day, cutoff = dates["report_date"], dates["cutoff_hour"]
     first, _ = dates["previous_window"]
     expected_profiles = set(monitored) if monitored is not None else None
-    required = {day - timedelta(days=offset) for offset in range(8)}
     scopes, observed = {}, set()
     calls = zip(summary.get("tools_used") or (), summary.get("requests") or (), summary.get("evidence") or ())
     for tool, arguments, text in calls:
@@ -106,4 +147,4 @@ def periods_observed(summary, dates, *, monitored=None):
             continue
         for page in range(1, last + 1):
             observed.update(pages[page][1])
-    return required <= {date for date, _ in observed} and (day, cutoff - 1) in observed
+    return cutoff > 0 and _continuous_cutoff(observed, first, day, cutoff) == cutoff

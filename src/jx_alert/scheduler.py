@@ -1,8 +1,8 @@
 """Scheduler: 08:30 daily report and review, hourly monitor, outbox worker (Beijing time).
 
 Each job re-reads the owner's switches on every run, so enabling a lane or
-choosing a recipient in the console needs no restart. SparkX reads share one
-single-thread executor; the outbox worker runs independently every 10 seconds.
+choosing a recipient in the console needs no restart. On MariaDB the morning review
+has its own executor so its first read does not wait for the daily report.
 """
 from datetime import datetime, timezone
 import logging
@@ -32,28 +32,27 @@ def _deliver(ids):
     return sent
 
 
-def morning_job(*, now=None):
-    """08:30–10:00 Beijing: the daily report and campaign review, each independently."""
+def morning_job(*, lane=None, now=None):
+    """One morning lane, or both in review-first order when running serially."""
     from jx_alert.reports.lanes import BEIJING, GENERATE_UNTIL, OPENS, queue_morning_lane
     from jx_alert.storage.db import SessionLocal, engine
     from jx_alert.storage.job_lock import JobAlreadyRunning, database_job_lock
 
-    clock = now or datetime.now(timezone.utc)
-    if not OPENS <= clock.astimezone(BEIJING).time() < GENERATE_UNTIL:
-        return
-    settings = load_runtime_settings()
-    for lane in ("daily", "review"):
+    for name in ((lane,) if lane else ("review", "daily")):
+        clock = now or datetime.now(timezone.utc)
+        if not OPENS <= clock.astimezone(BEIJING).time() < GENERATE_UNTIL:
+            return
         try:
-            with database_job_lock(engine, f"jx_{lane}"), SessionLocal() as db:
-                result = queue_morning_lane(db, settings, lane, now=clock)
+            with database_job_lock(engine, f"jx_{name}"), SessionLocal() as db:
+                result = queue_morning_lane(db, load_runtime_settings(), name, now=clock)
                 db.commit()
             if result["status"] not in _QUIET:
-                logger.info("Lane %s status=%s error=%s queued=%s sent=%s", lane, result["status"],
+                logger.info("Lane %s status=%s error=%s queued=%s sent=%s", name, result["status"],
                             result.get("error"), len(result.get("outbox_ids") or []), _deliver(result.get("outbox_ids")))
         except JobAlreadyRunning:
             continue
         except Exception as exc:  # noqa: BLE001 - one lane must not stop the other.
-            logger.error("Lane %s failed: %s", lane, type(exc).__name__)
+            logger.error("Lane %s failed: %s", name, type(exc).__name__)
 
 
 def hourly_job(*, now=None):
@@ -99,19 +98,26 @@ def skills_job():
 
 
 def main():
+    from jx_alert.storage.db import engine
+
     settings = get_settings()
     if not settings.scheduler_enabled:
         logger.info("SCHEDULER_ENABLED=false; scheduler process exits without starting jobs.")
         return
     init_db()
-    scheduler = BlockingScheduler(timezone="Asia/Shanghai", executors={
-        "default": ThreadPoolExecutor(max_workers=2), "sparkx": ThreadPoolExecutor(max_workers=1)})
+    executors = {"default": ThreadPoolExecutor(max_workers=2), "sparkx": ThreadPoolExecutor(max_workers=1)}
+    morning_jobs = [("morning", None, "sparkx")]
+    if engine.dialect.name in {"mysql", "mariadb"}:
+        executors["review"] = ThreadPoolExecutor(max_workers=1)
+        morning_jobs = [("morning", "daily", "sparkx"), ("review", "review", "review")]
     beijing = "Asia/Shanghai"
-    scheduler.add_job(morning_job, CronTrigger(hour=8, minute=30, timezone=beijing), id="morning",
-                      executor="sparkx", max_instances=1, coalesce=True, misfire_grace_time=1800)
-    # Recovery inside 08:30–10:00 after a restart, a SparkX failure or a late recipient change.
-    scheduler.add_job(morning_job, IntervalTrigger(minutes=5), id="morning_recovery", executor="sparkx",
-                      max_instances=1, coalesce=True, misfire_grace_time=120)
+    scheduler = BlockingScheduler(timezone=beijing, executors=executors)
+    for job_id, lane, executor in morning_jobs:
+        options = dict(kwargs={"lane": lane}, executor=executor, max_instances=1, coalesce=True)
+        scheduler.add_job(morning_job, CronTrigger(hour=8, minute=30, timezone=beijing), id=job_id,
+                          misfire_grace_time=1800, **options)
+        scheduler.add_job(morning_job, IntervalTrigger(minutes=5), id=f"{job_id}_recovery",
+                          misfire_grace_time=120, **options)
     scheduler.add_job(hourly_job, CronTrigger(minute=5, timezone=beijing), id="hourly", executor="sparkx",
                       max_instances=1, coalesce=True, misfire_grace_time=1200)
     scheduler.add_job(hourly_job, IntervalTrigger(minutes=10), id="hourly_recovery", executor="sparkx",

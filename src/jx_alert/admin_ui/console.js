@@ -396,6 +396,7 @@
       const parts = [runLabel(last.status).text];
       if (last.report_date) parts.push(`美西报表日 ${last.report_date}`
         + (last.cutoff_hour ? ` ${String(last.cutoff_hour).padStart(2, "0")}:00 前` : ""));
+      if (last.hours_checked_at) parts.push(`小时数据核验（北京）${formatTime(last.hours_checked_at)}`);
       if (last.findings !== undefined && last.findings !== null) parts.push(`提醒 ${last.findings} 个`);
       if (last.sparkx_calls) parts.push(`查询 SparkX ${last.sparkx_calls} 次`);
       if (last.tokens) parts.push(`Token ${formatTokens(last.tokens)}` + (last.model ? `（${last.model}）` : ""));
@@ -692,6 +693,7 @@
       const cutoff = info.cutoff_hour ? ` ${String(info.cutoff_hour).padStart(2, "0")}:00 前` : "";
       return [info.report_date ? "美西 " + info.report_date + cutoff : "",
               info.previous_window ? (cutoff ? "前 7 日同时段 " : "前 7 日基准 ") + info.previous_window.join(" ~ ") : "",
+        info.hours_checked_at ? `小时数据核验（北京）${formatTime(info.hours_checked_at)}` : "",
         info.day ? "美西 " + info.day : "", info.profiles !== undefined ? `店铺 ${info.profiles} 家` : "",
         info.sparkx_calls !== undefined && info.sparkx_calls !== null ? `SparkX 查询 ${info.sparkx_calls} 次` : "",
         info.findings !== undefined ? `提醒 ${info.findings} 个` : "", info.seconds !== undefined ? `用时 ${info.seconds} 秒` : "",

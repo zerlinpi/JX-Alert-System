@@ -89,6 +89,24 @@ def test_daily_report_goes_to_the_group_and_the_company_lead_once(settings, sess
         assert receipt.metadata_json["sparkx_calls"] == 4 and receipt.metadata_json["model"] == "deepseek-v4-pro"
 
 
+def test_slow_review_failure_waits_ten_minutes_from_completion(settings, session_factory, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(lanes, "monotonic", lambda: clock[0])
+
+    def fail(*args, **kwargs):
+        clock[0] += 15 * 60
+        raise ValueError("fixture")
+
+    with session_factory() as db:
+        assert lanes.queue_morning_lane(db, settings, "review", now=SEND, runner=fail)["status"] == "FAILED"
+        job = db.scalar(select(SyncJob).where(SyncJob.job_type == "jx_review"))
+        assert job.finished_at - job.started_at == timedelta(minutes=15)
+        assert lanes.queue_morning_lane(db, settings, "review", now=SEND + timedelta(minutes=24),
+                                        runner=runner_for())["status"] == "RETRY_LATER"
+        assert lanes.queue_morning_lane(db, settings, "review", now=SEND + timedelta(minutes=25),
+                                        runner=runner_for())["status"] == "QUEUED"
+
+
 def test_switches_window_dry_run_and_missing_credentials(settings, session_factory):
     enable(settings, daily={"enabled": False})
     with session_factory() as db:
@@ -386,13 +404,14 @@ def test_review_preview_and_excel_show_one_marketplace_day_and_its_baseline(sett
         strings = book.read("xl/sharedStrings.xml").decode("utf-8")
     assert "统计日（美西）：2026-11-22" in strings
     assert "前 7 日基准日期（美西）：2026-11-15 ~ 2026-11-21" in strings
+    assert "小时数据核验时间" not in strings and "hours_checked_at" not in info
 
 
 def test_intraday_review_cutoff_is_visible_in_preview_cards_recipient_copy_and_excel(settings, session_factory):
     now = SEND.replace(month=12, day=4)
     result = {**lane_result("review"), "report_date": "2026-12-03", "window": ["2026-12-03"] * 2,
               "previous_window": ["2026-11-26", "2026-12-02"], "cutoff_hour": 14,
-              "as_of": "2026-12-03T16:30:00-08:00"}
+              "as_of": "2026-12-03T16:30:00-08:00", "hours_checked_at": "2026-12-04T01:07:03+00:00"}
     runner = runner_for({"review": result})
     map_operators(settings, {"101": ("ou_op1", "运营甲"), "102": ("ou_op2", "运营乙")})
     title = "广告异常复盘 · 2026-12-03 美西 14:00 前 · 对比前 7 日同时段"
@@ -400,6 +419,7 @@ def test_intraday_review_cutoff_is_visible_in_preview_cards_recipient_copy_and_e
         values, info = lanes.preview(settings, "review", now=now, db=db, runner=runner)
         assert values[0]["header"]["title"]["content"] == title
         assert info["cutoff_hour"] == 14 and info["as_of"] == result["as_of"]
+        assert info["hours_checked_at"] == result["hours_checked_at"]
         assert info["previous_window"] == ["2026-11-26", "2026-12-02"]
         assert lanes.queue_morning_lane(db, settings, "review", now=now, runner=runner)["status"] == "QUEUED"
         own = next(row for row in rows(db) if row.chat_id == "ou_op1")
@@ -410,10 +430,12 @@ def test_intraday_review_cutoff_is_visible_in_preview_cards_recipient_copy_and_e
         strings = excel_strings(settings, own_book)
         assert "广告异常复盘_2026-12-03" in own_book.payload["file"]["name"]
         assert "数据截至（美西）：14:00 前" in strings
+        assert "小时数据核验时间（北京）：2026-12-04 09:07" in strings
         assert "前 7 日同时段基准日期（美西）：2026-11-26 ~ 2026-12-02" in strings
         assert "SP-Exact" not in strings
         receipt = db.scalar(select(SyncJob).where(SyncJob.job_type == "jx_review"))
         assert receipt.metadata_json["cutoff_hour"] == 14 and receipt.metadata_json["as_of"] == result["as_of"]
+        assert receipt.metadata_json["hours_checked_at"] == result["hours_checked_at"]
 
 
 def test_scheduled_review_delivers_complete_long_note_and_scopes_its_continuations(settings, session_factory):

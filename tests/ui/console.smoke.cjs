@@ -48,7 +48,7 @@ const reviewResult = { cards: reviewNames.map((name) => ({
   ...card, header: { template: "orange", title: { content: name } },
 })), text: "高爽\n投放 A\n皮泽霖\n投放 B\n复盘说明",
   info: { ...doneResult.info, review_pages: reviewNames, report_date: "2026-12-03",
-    cutoff_hour: 14, previous_window: ["2026-11-26", "2026-12-02"] } };
+    cutoff_hour: 14, previous_window: ["2026-11-26", "2026-12-02"], hours_checked_at: "2026-12-04T01:07:03Z" } };
 const view = (id) => ({ job: id, ...jobs[id].state });
 // The Skills page as the server answers it: the official catalog with each Skill's state.
 let installedNewSkill = false;
@@ -90,7 +90,9 @@ const responses = {
     lanes: { daily: { enabled: true, last: { status: "SUCCEEDED", at: "2026-11-24T00:31:00Z", queued: 2,
                report_date: "2026-11-22", delivery: { total: 2, delivered: 1, rejected: 1 },
                sparkx_calls: 6, tokens: 183000, model: "deepseek-flash" } },
-             review: { enabled: true, last: null }, hourly: { enabled: false, last: null, start_hour: 9, end_hour: 24 } },
+             review: { enabled: true, last: { status: "SUCCEEDED", at: "2026-12-04T00:30:00Z",
+               report_date: "2026-12-03", cutoff_hour: 14, hours_checked_at: "2026-12-04T01:07:03Z" } },
+             hourly: { enabled: false, last: null, start_hour: 9, end_hour: 24 } },
     recent: [{ created_at: "2026-11-24T00:31:00Z", lane: "08:30 日报", recipient: "负责人：老板", status: "DELIVERED" }], csrf: "a".repeat(64) }),
   "GET /console/api/stores": () => ({ revision: "0".repeat(64), roster_at: "2026-11-24T00:30:00Z", rows: storeRows() }),
   "GET /console/api/members": () => ({ members: [{ id: "ou_op1", name: "皮泽霖" }, { id: "ou_op2", name: "高爽" }] }),
@@ -200,6 +202,10 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
     && $("lane-rows").rows[0].cells[5].textContent === "送达 1/2 条 · 飞书拒绝 1 条"
     && $("lane-rows").rows[0].cells[5].querySelector(".badge.bad") !== null]);
   checks.push(["recent rows", $("recent-rows").textContent.includes("已送达")]);
+  checks.push(["overview distinguishes Pacific cutoff and Beijing source check",
+    $("lane-rows").rows[1].cells[4].textContent.includes("美西报表日 2026-12-03 14:00 前")
+    && $("lane-rows").rows[1].cells[4].textContent.includes("小时数据核验（北京）12/04 09:07")
+    && !$("lane-rows").rows[0].cells[4].textContent.includes("小时数据核验")]);
 
   click(doc.querySelector('[data-view="stores"]'));
   await tick();
@@ -327,6 +333,7 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
     && picker.value === "0" && shown() === "高爽"]);
   checks.push(["intraday review preview displays the source cutoff and same-hour baseline",
     $("preview-info").textContent.includes("美西 2026-12-03 14:00 前")
+    && $("preview-info").textContent.includes("小时数据核验（北京）12/04 09:07")
     && $("preview-info").textContent.includes("前 7 日同时段 2026-11-26 ~ 2026-12-02")]);
   picker.focus();
   picker.value = "1"; change(picker);

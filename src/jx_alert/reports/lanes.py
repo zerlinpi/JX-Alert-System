@@ -24,9 +24,11 @@ from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 import json
 import logging
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from jx_alert.ai.deepseek import DeepSeekError
 from jx_alert.notifications.cards import simple_card
@@ -34,6 +36,7 @@ from jx_alert.reports import archive, cards, recipients, review, review_paging, 
 from jx_alert.reports import settings as lane_settings
 from jx_alert.sparkx import stores as directory_module
 from jx_alert.sparkx.client import SparkXError
+from jx_alert.storage.job_lock import JobAlreadyRunning, database_job_lock
 
 _LOG = logging.getLogger(__name__)
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -188,11 +191,14 @@ def _jobs(db, lane, field, value):
         .order_by(SyncJob.id.desc())))
 
 
-def _receipt(db, lane, status, now, **metadata):
+def _receipt(db, lane, status, now, *, started_timer=None, **metadata):
     from jx_alert.storage.models import SyncJob
 
     instant = _utc(now)
-    job = SyncJob(job_type=JOBS[lane], status=status, started_at=instant, finished_at=instant,
+    # Match MariaDB's whole-second timestamps, including when the scheduler clock is injected.
+    elapsed = 0 if started_timer is None else int(monotonic() - started_timer)
+    job = SyncJob(job_type=JOBS[lane], status=status, started_at=instant,
+                  finished_at=instant + timedelta(seconds=elapsed),
                   store_count=metadata.pop("store_count", 0), metadata_json=metadata)
     db.add(job)
     db.flush()
@@ -201,8 +207,8 @@ def _receipt(db, lane, status, now, **metadata):
 
 def _retry_later(jobs, now, *, limit, pause=timedelta(minutes=10)):
     failures = [job for job in jobs if job.status == "FAILED"]
-    return len(failures) >= limit or bool(failures and failures[0].started_at
-                                          and _utc(now) - failures[0].started_at < pause)
+    last = (failures[0].finished_at or failures[0].started_at) if failures else None
+    return len(failures) >= limit or bool(last and _utc(now) - last < pause)
 
 
 def _enqueue(db, lane, slot, delivery, card, now, extra, part=0, *, scope=None):
@@ -276,6 +282,10 @@ def report_book(lane, result, text, now, *, title, responsible=None):
     if cutoff:
         details = [("数据截至（美西）", f"{cutoff} 前"),
                    ("前 7 日同时段基准日期（美西）", before)]
+        if checked := result.get("hours_checked_at"):
+            checked_at = datetime.fromisoformat(checked)
+            details.append(("小时数据核验时间（北京）", checked_at.astimezone(BEIJING).strftime("%Y-%m-%d %H:%M")))
+            now = datetime.now(timezone.utc)  # The workbook is produced after the source check and analysis.
     return workbook.review_name(result["report_date"]), workbook.report_book(
         title, text, period_label="统计日（美西）", period=result["report_date"],
         details=[*details, *_responsible_line(responsible)], created=now)
@@ -312,10 +322,19 @@ def save_book(settings, folder, book, now, *, who=None):
 def _remember(db, now):
     def remember(roster):
         try:
-            with db.begin_nested():
-                directory_module.record_roster(db, roster, now)
-        except Exception:  # noqa: BLE001 - a snapshot must never fail the lane.
-            pass
+            engine = db.get_bind().engine
+            if engine.dialect.name in {"mysql", "mariadb"}:
+                # Publish before model analysis so concurrent lanes see the same committed roster.
+                with database_job_lock(engine, "jx_roster", pin_connection=True) as connection:
+                    with Session(connection) as snapshot, snapshot.begin():
+                        directory_module.record_roster(snapshot, roster, now)
+            else:
+                with db.begin_nested():
+                    directory_module.record_roster(db, roster, now)
+        except JobAlreadyRunning:
+            return  # Another lane is already publishing the authorized roster.
+        except Exception as exc:  # noqa: BLE001 - the lane uses its live authorized roster.
+            _LOG.warning("Could not archive authorized roster (%s)", type(exc).__name__)
     return remember
 
 
@@ -358,6 +377,8 @@ def _review_comparison(result):
     data = {"previous_window": result["previous_window"]}
     if _review_cutoff(result):
         data.update(cutoff_hour=result["cutoff_hour"], as_of=result.get("as_of"))
+        if result.get("hours_checked_at"):
+            data["hours_checked_at"] = result["hours_checked_at"]
     return data
 
 
@@ -460,15 +481,16 @@ def _gate(settings, config, now):
     return None
 
 
-def _skip_morning_no_recipient(db, lane, now, day, jobs):
+def _skip_morning_no_recipient(db, lane, now, day, jobs, started_timer):
     if not any(job.status == "SKIPPED" for job in jobs):
-        _receipt(db, lane, "SKIPPED", now, day=day, reason="NO_RECIPIENT",
+        _receipt(db, lane, "SKIPPED", now, started_timer=started_timer, day=day, reason="NO_RECIPIENT",
                  message="当前通知选项没有可核验的飞书接收人。")
     return {"status": "NO_RECIPIENT"}
 
 
 def queue_morning_lane(db, settings, lane, *, now, runner=None):
     """Run DeepSeek once, freeze the cards and enqueue them per recipient for today's Beijing date."""
+    started_timer = monotonic()
     if lane not in {"daily", "review"}:
         raise ValueError("Unknown morning lane")
     if now.tzinfo is None or now.utcoffset() is None:
@@ -494,15 +516,15 @@ def queue_morning_lane(db, settings, lane, *, now, runner=None):
     directory = directory_module.load(settings)
     if not plans:
         if lane != "review" or not config["to_operators"]:
-            return _skip_morning_no_recipient(db, lane, now, day, jobs)
+            return _skip_morning_no_recipient(db, lane, now, day, jobs, started_timer)
         mapped = [pid for pid in directory["profiles"] if directory_module.monitored(directory, pid)]
         if not recipients.operator_deliveries(settings, routing_data, directory, lane, mapped):
-            return _skip_morning_no_recipient(db, lane, now, day, jobs)
+            return _skip_morning_no_recipient(db, lane, now, day, jobs, started_timer)
     try:
         result = _run(settings, lane, config, now=now, directory=directory, db=db, runner=runner)
     except (SparkXError, DeepSeekError, ValueError) as exc:
         failure = _failure(exc)
-        _receipt(db, lane, "FAILED", now, day=day, **failure)
+        _receipt(db, lane, "FAILED", now, started_timer=started_timer, day=day, **failure)
         return {"status": "FAILED", **failure}
     color = "blue" if lane == "daily" else ("orange" if result["stores"] else "green")
     title = _title(lane, result)
@@ -526,10 +548,10 @@ def queue_morning_lane(db, settings, lane, *, now, runner=None):
                 db, settings, result, directory, routing_data, plans, config, now, layout, values, extra)
         except tasks.ReviewOutputError as exc:
             failure = _failure(exc)
-            _receipt(db, lane, "FAILED", now, day=day, **failure)
+            _receipt(db, lane, "FAILED", now, started_timer=started_timer, day=day, **failure)
             return {"status": "FAILED", **failure}
         if not ids and (layout.affected_profiles or not plans):
-            return _skip_morning_no_recipient(db, lane, now, day, jobs)
+            return _skip_morning_no_recipient(db, lane, now, day, jobs, started_timer)
     else:
         content = result["content"]
         values = cards.report_cards(title, content, color=color)
@@ -554,7 +576,8 @@ def queue_morning_lane(db, settings, lane, *, now, runner=None):
         comparison = _review_comparison(result)
         if not ids:
             comparison.update(reason="NO_FINDINGS", message="本次复盘未列出可通知的异常活动。")
-    _receipt(db, lane, "SUCCEEDED", now, day=day, outbox_ids=ids, cards=len(values), stores=affected,
+    _receipt(db, lane, "SUCCEEDED", now, started_timer=started_timer, day=day, outbox_ids=ids,
+             cards=len(values), stores=affected,
              report_date=result["report_date"], window=result["window"], operator_copies=scoped, files=files,
              missing_attachments=missing_attachments, **comparison,
              store_count=len(result["profiles"]), **_summary(result))
