@@ -142,9 +142,8 @@ class PreviewJobs:
 
     One preview runs at a time (it shares the SparkX token with the scheduled lanes).
     Asking again for a lane returns its running preview, or the finished one for the
-    same settings, instead of starting (and paying for) another DeepSeek run; only
-    「重新生成」 (fresh) replaces a finished result. Finished previews are kept for
-    30 minutes after they finish.
+    same settings and store directory, instead of starting another DeepSeek run.
+    Finished previews are kept for 30 minutes after they finish.
     """
 
     TTL = 30 * 60
@@ -157,7 +156,7 @@ class PreviewJobs:
         self._jobs = {key: job for key, job in self._jobs.items()
                       if job["status"] == "running" or now - job["done"] < self.TTL}
 
-    def start(self, lane, signature, work, *, fresh=False, admit=None):
+    def start(self, lane, signature, work, *, directory_revision, fresh=False, admit=None):
         """(job id, reused, same settings). ``admit`` runs (and may raise) only before a new run."""
         with self._lock:
             now = time.monotonic()
@@ -166,8 +165,9 @@ class PreviewJobs:
             running = [(key, job) for key, job in own if job["status"] == "running"]
             if running:
                 key, job = running[0]
-                return key, True, job["signature"] == signature
-            done = [(key, job) for key, job in own if job["status"] == "done" and job["signature"] == signature]
+                return key, True, job["signature"] == signature and job["directory_revision"] == directory_revision
+            done = [(key, job) for key, job in own if job["status"] == "done" and job["signature"] == signature
+                    and job["directory_revision"] == directory_revision]
             if done and not fresh:
                 key, _ = max(reversed(done), key=lambda item: item[1]["done"])
                 return key, True, True
@@ -180,6 +180,7 @@ class PreviewJobs:
             key = secrets.token_urlsafe(12)
             self._jobs[key] = {"at": now, "done": now, "status": "running", "lane": lane, "signature": signature,
                                "result": None, "private": None, "error": None, "sent": [],
+                               "directory_revision": directory_revision,
                                "started_at": datetime.now(timezone.utc).isoformat()}
 
         def target():
@@ -194,6 +195,7 @@ class PreviewJobs:
             with self._lock:
                 if key in self._jobs:
                     self._jobs[key].update(status=status, result=result, private=private, error=error,
+                                           directory_revision=(private["directory_revision"] if private else directory_revision),
                                            done=time.monotonic(), finished_at=datetime.now(timezone.utc).isoformat())
 
         threading.Thread(target=target, name="console-preview", daemon=True).start()
@@ -205,16 +207,21 @@ class PreviewJobs:
             raise ConsoleError("预览已过期，请重新生成。", 404)
         return job
 
-    def get(self, key):
+    def get(self, key, *, directory_revision=None):
         with self._lock:
             job = self._job(key)
-            return {name: list(job[name]) if name == "sent" else job.get(name) for name in self._VIEW}
+            view = {name: list(job[name]) if name == "sent" else job.get(name) for name in self._VIEW}
+            if (job["status"] == "done" and directory_revision is not None
+                    and job["directory_revision"] != directory_revision):
+                view.update(status="failed", result=None, error="店铺设置已更新，请重新生成预览。")
+            return view
 
-    def latest(self, lane):
+    def latest(self, lane, *, directory_revision):
         """The lane's running preview, else its most recently finished one (None when there is none)."""
         with self._lock:
             self._purge(time.monotonic())
-            own = [(key, job) for key, job in self._jobs.items() if job["lane"] == lane]
+            own = [(key, job) for key, job in self._jobs.items() if job["lane"] == lane
+                   and (job["status"] == "running" or job["directory_revision"] == directory_revision)]
             if not own:
                 return None
             return max(reversed(own), key=lambda item: (item[1]["status"] == "running", item[1]["done"]))[0]
@@ -569,7 +576,8 @@ class OwnerConsole:
         info["mentions"] = audience["operators"]  # names only: who a group test send would @
         book = info.pop("workbook", None)  # (file name, bytes): stays on the server for a test send
         info["excel"] = bool(book)
-        private = {"cards": values, "stores": audience["stores"], "workbook": book}
+        private = {"cards": values, "stores": audience["stores"], "workbook": book,
+                   "directory_revision": info.pop("directory_revision")}
         if not values:
             text = "当前没有需要提醒的广告活动。" if lane == "hourly" else "没有生成内容。"
             return {"cards": [], "text": text, "info": info}, private
@@ -577,10 +585,13 @@ class OwnerConsole:
 
     def _start_preview(self, request, payload):
         lane, config, fresh = self._preview_config(payload)
+        revision = directory_module.load(self.settings)["revision"]
         key, reused, current = self.previews.start(
-            lane, preview_signature(lane, config), lambda: self._run_preview(lane, config), fresh=fresh,
+            lane, preview_signature(lane, config), lambda: self._run_preview(lane, config),
+            directory_revision=revision, fresh=fresh,
             admit=lambda: self._limit(request, "preview", 3, 6, "预览太频繁，请一分钟后重试。"))
-        return {**self.previews.get(key), "job": key, "lane": lane, "reused": reused, "current": current}
+        return {**self.previews.get(key, directory_revision=revision), "job": key, "lane": lane,
+                "reused": reused, "current": current}
 
     def _test_send(self, request, payload):
         """Queue a finished preview's cards (server-side copy) as a test send; no new DeepSeek run."""
@@ -594,6 +605,8 @@ class OwnerConsole:
         if not self.settings.delivery_enabled():
             raise ConsoleError("服务器未开启飞书发送（演练模式或飞书应用未启用），测试消息不会发出。", 409)
         lane, private = self.previews.claim_send(payload["job"])
+        if private["directory_revision"] != directory_module.load(self.settings)["revision"]:
+            raise ConsoleError("店铺设置已更新，请重新生成预览后再发送。", 409)
         with self.session_factory() as db:
             try:
                 result = lanes.queue_test(db, self.settings, lane, private["cards"], now=datetime.now(timezone.utc),
@@ -788,12 +801,14 @@ class OwnerConsole:
             return await run(self._writes)
         if path == "/console/api/reports/preview":
             lane = request.query_params.get("lane")
+            revision = (await run(directory_module.load, self.settings))["revision"]
             if lane is None:
-                return self.previews.get(request.query_params.get("job"))
+                return self.previews.get(request.query_params.get("job"), directory_revision=revision)
             if lane not in lanes.LANES:
                 raise ConsoleError("预览类型无效。", 400)
-            key = self.previews.latest(lane)
-            return {"job": None, "status": None} if key is None else {**self.previews.get(key), "job": key}
+            key = self.previews.latest(lane, directory_revision=revision)
+            return ({"job": None, "status": None} if key is None
+                    else {**self.previews.get(key, directory_revision=revision), "job": key})
         if path == "/console/api/deliveries":
             def deliveries():
                 with self.session_factory() as db:

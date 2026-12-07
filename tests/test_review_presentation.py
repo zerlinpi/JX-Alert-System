@@ -9,11 +9,12 @@ WUU = {"open_id": "ou_wu", "name": "吴学钦"}
 GAO = {"open_id": "ou_gao", "name": "高爽"}
 
 
-def render(text, mappings, *, roster=ROSTER, profiles=None, disabled=()):
+def render(text, mappings, *, roster=ROSTER, profiles=None, disabled=(), campaign_profiles=None):
     directory = {"profiles": {pid: {"monitored": pid not in disabled, "operators": members}
                               for pid, members in mappings.items()}}
     return review.prepare(text, title="广告异常复盘", roster=roster, names=stores.display_names(roster),
-                          directory=directory, profiles=list(roster) if profiles is None else profiles)
+                          directory=directory, profiles=list(roster) if profiles is None else profiles,
+                          campaign_profiles=campaign_profiles)
 
 
 def test_owner_order_compact_data_and_footer_preserve_review_details():
@@ -43,9 +44,10 @@ def test_owner_order_compact_data_and_footer_preserve_review_details():
 **建议动作**
 核对前三个搜索词。""", {"101": [AREA], "102": [GAO], "103": [GAO]})
 
-    assert value.labels == ["高爽", "Stephen", "未映射运营", "复盘概览"]
-    assert value.scopes == [("ou_gao", ["102", "103"]), ("ou_stephen", ["101"]), (None, []), (None, [])]
-    first, second, last, summary = map(plain_text, value.cards)
+    assert value.labels == ["高爽", "Stephen", "未映射运营", "店铺归属待核对", "复盘概览"]
+    assert value.scopes == [("ou_gao", ["102", "103"]), ("ou_stephen", ["101"]),
+                            (None, []), (None, []), (None, [])]
+    first, second, unmapped, unresolved, summary = map(plain_text, value.cards)
     assert "高爽" in first.splitlines()[1]
     assert "甲活动" in first and "乙活动" in first and "丙活动" not in first
     assert "店铺 | 广告活动 | 异常 | 关键数据" in first
@@ -56,14 +58,14 @@ def test_owner_order_compact_data_and_footer_preserve_review_details():
     assert "丙活动" in second and "机会 · 低花费高转化" in second
     assert "店铺汇总" not in first
     assert "全店零曝光" in first
-    assert "三号活动" in last and "全店无曝光" in last
+    assert "三号活动" in unresolved and "全店无曝光" in unmapped
     assert "两家店需要控制点击成本" not in summary
     assert "3 个可比异常活动当日合计花费 $171.10，前 7 日日均 $78.00" in summary
     assert "3 个活动当日有花费、广告订单为 0，合计花费 $171.10" in summary
-    assert "CPC 调至 $1.70" not in last and "核对前三个搜索词" not in summary
+    assert "CPC 调至 $1.70" not in unresolved + unmapped and "核对前三个搜索词" not in summary
     assert "核对前三个搜索词" in value.workbook_text
-    assert "错误运营" not in first + second + last + value.workbook_text
-    assert "模型自己指定的人" not in first + second + last + value.workbook_text
+    assert "错误运营" not in first + second + unmapped + unresolved + value.workbook_text
+    assert "模型自己指定的人" not in first + second + unmapped + unresolved + value.workbook_text
     assert value.workbook_text.index("**高爽**") < value.workbook_text.index("B000000001")
     assert value.workbook_text.index("**Stephen**") < value.workbook_text.index("异常店铺总览")
     assert "店铺汇总" in value.workbook_text and "CPC 调至 $1.70" in value.workbook_text
@@ -182,7 +184,7 @@ def test_ambiguous_or_conflicting_store_ids_never_assign_a_guessed_operator():
 说明放在最后。""", {"101": [AREA, WUU], "102": [GAO],
                      "103": [{"open_id": "ou_without_name", "name": ""}]}, roster=roster)
 
-    assert value.labels == ["Stephen", "吴学钦", "运营姓名未设置", "高爽", "未映射运营"]
+    assert value.labels == ["Stephen", "吴学钦", "运营姓名未设置", "高爽", "店铺归属待核对"]
     assert all("共同负责活动" in plain_text(card) for card in value.cards[:2])
     assert value.scopes == [(None, []), (None, []), ("ou_without_name", ["103"]), (None, []), (None, [])]
     assert value.operator_copies["ou_stephen"][2] == ["101"]  # A private copy includes opportunity data.
@@ -228,6 +230,58 @@ def test_active_store_does_not_inherit_an_ambiguous_row_when_same_name_store_is_
     assert not value.affected_profiles and set(value.operator_copies) == {"ou_stephen"}
     personal, excel, ids = value.operator_copies["ou_stephen"]
     assert ids == ["101"] and "归属不确定" not in plain_text(personal[0]) + excel
+
+
+def test_same_name_profiles_use_observed_campaigns_and_keep_unverified_rows_with_the_lead():
+    roster = {pid: {"name": "香港川页", "country": country, "store_type": "seller"}
+              for pid, country in (("101", "US"), ("102", "CA"), ("103", "MX"))}
+    roster["104"] = {"name": "新店", "country": "US"}
+    evidence = {
+        ("id", "9001"): {"101"},
+        ("name", stores._look("美国活动")): {"101"},
+        ("pair", f"9001:{stores._look('美国活动')}"): {"101"},
+        ("name", stores._look("以名字确认")): {"101"},
+        ("id", "9002"): {"102"},
+        ("name", stores._look("ID 与店铺冲突")): {"102"},
+        ("pair", f"9002:{stores._look('ID 与店铺冲突')}"): {"102"},
+        ("id", "9003"): {"101"},
+        ("name", stores._look("同名活动")): {"101", "103"},
+        ("name", stores._look("只有明确负责人待设")): {"104"},
+    }
+    value = render("""| 店铺 | Profile ID | Campaign | Campaign ID | 异常 |
+| --- | --- | --- | --- | --- |
+| 香港川页 | — | 美国活动 | 9001 | 点击率下降 |
+| 香港川页 | — | 以名字确认 | — | 点击率下降 |
+| 香港川页 | 101 | ID 与店铺冲突 | 9002 | 点击率下降 |
+| 香港川页 | 101 | ID 与名称冲突 | 9002 | 点击率下降 |
+| 香港川页 | — | 同名活动 | — | 点击率下降 |
+| 香港川页 | 101 | 同名活动 | — | 凭模型指定店铺 |
+| 香港川页 | 101 | 没有来源 | — | 点击率下降 |
+| 香港川页 | 101 | 美国活动 | 9888 | 点击率下降 |
+| 香港川页 | 101 | 美国活动 | 9003 | 同店的活动名称与 ID 不一致 |
+| 香港川页 | 101 | ID 与店铺冲突 | 9003 | 点击率下降 |
+| 新店 | — | 只有明确负责人待设 | — | 点击率下降 |
+
+**复盘说明**
+- 香港川页（101）：美国站点有明确归属的说明。
+- 香港川页：站点未核对的说明。
+""", {"101": [AREA], "102": [WUU], "103": [GAO]}, roster=roster,
+                   disabled=["102", "103"], campaign_profiles=evidence)
+
+    assert value.labels == ["Stephen", "未映射运营", "店铺归属待核对"]
+    assert value.affected_profiles == ["101", "104"]
+    assert value.scopes == [("ou_stephen", ["101"]), (None, []), (None, [])]
+    resolved, unmapped, unresolved = map(plain_text, value.cards)
+    assert "美国活动" in resolved and "以名字确认" in resolved and "美国站点有明确归属的说明" in resolved
+    assert "只有明确负责人待设" in unmapped
+    assert "ID 与店铺冲突" in unresolved and "同名活动" in unresolved and "没有来源" in unresolved
+    assert "凭模型指定店铺" in unresolved and "同店的活动名称与 ID 不一致" in unresolved
+    assert "Profile ID" not in value.workbook_text
+    pages, excel, ids = value.operator_copies["ou_stephen"]
+    personal = "\n".join(map(plain_text, pages)) + excel
+    assert ids == ["101"] and "美国活动" in personal and "以名字确认" in personal
+    assert all(word not in personal for word in ("ID 与店铺冲突", "ID 与名称冲突", "同名活动",
+                                                 "没有来源", "9888", "9003", "站点未核对", "新店", "Profile ID"))
 
 
 def test_overview_counts_the_same_activity_once_and_compares_only_paired_observations():

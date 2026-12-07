@@ -11,8 +11,10 @@ from jx_alert.sparkx import stores
 _HEADERS = ("店铺", "广告活动", "异常", "关键数据")
 _STORE = ("店铺", "店铺名", "店铺名称", "商城", "广告账户", "store", "storename", "profile", "profilename")
 _PROFILE = ("店铺id", "账户id", "profileid")
-_CAMPAIGN = ("广告活动", "广告活动名", "广告活动名称", "广告名称", "活动", "活动名", "活动名称",
-             "campaign", "campaignname", "广告活动id", "campaignid")
+_CAMPAIGN_NAME = ("广告活动", "广告活动名", "广告活动名称", "广告名称", "活动", "活动名", "活动名称",
+                  "campaign", "campaignname")
+_CAMPAIGN_ID = ("广告活动id", "campaignid", "活动id")
+_CAMPAIGN = _CAMPAIGN_NAME + _CAMPAIGN_ID
 _ISSUE = ("异常", "异常类型", "问题", "问题类型", "主要问题", "异常原因", "异常表现", "提醒类型", "类型")
 _ADVICE = ("建议", "建议动作", "建议cpc", "建议出价", "处理建议", "优化建议", "处理动作")
 _STORE_KEYS = set(_STORE + _PROFILE)
@@ -65,6 +67,7 @@ _OVERVIEW_FIELDS = ((_SPEND, "amount"), (_AVG_SPEND, "amount"), (_ORDERS, "order
                     (_SALES, "amount"), (_AVG_SALES, "amount"), (_ACOS, "rate"), (_BASE_ACOS, "rate"))
 _CURRENCY = ("currency", "currencycode", "币种", "货币", "货币代码")
 _UNLISTED = "本次复盘未列出以下店铺的异常活动。"
+_UNRESOLVED = "店铺归属待核对"
 
 
 @dataclass
@@ -99,12 +102,17 @@ def _alias_index(roster, names, profiles):
     return aliases, allowed & roster.keys()
 
 
-def _match(name, profile, aliases, allowed):
+def _match(name, profile, aliases, allowed, *, evidence=None, require_unique=False):
     matches = aliases.get(stores._look(name), set())
-    if profile in allowed:
-        return profile if name in _BLANK or profile in matches else None
+    if evidence is not None:
+        matches = matches & evidence
     if profile not in _BLANK:
-        return None
+        if profile not in allowed or (evidence is not None and profile not in evidence):
+            return None
+        # A model-supplied profile ID cannot break a campaign name collision.
+        if require_unique and len(evidence if name in _BLANK else matches) != 1:
+            return None
+        return profile if name in _BLANK or profile in matches else None
     return next(iter(matches & allowed), None) if len(matches) == 1 else None
 
 
@@ -122,8 +130,9 @@ def _has_alert(item):
     return issue not in _BLANK and not _OPPORTUNITY.search(issue)
 
 
-def _without_people(headers, rows):
-    kept = [index for index, heading in enumerate(headers) if stores._look(heading) not in _OPERATOR]
+def _without_routing_columns(headers, rows):
+    internal = _OPERATOR | set(_PROFILE)
+    kept = [index for index, heading in enumerate(headers) if stores._look(heading) not in internal]
     return [headers[index] for index in kept], [[row[index] for index in kept] for row in rows]
 
 
@@ -140,7 +149,16 @@ def _metrics(columns, row, *, private=False):
     return "\n".join(" · ".join(facts[index:index + 2]) for index in range(0, len(facts), 2))
 
 
-def _findings(text, roster, names, profiles):
+def _campaign_scope(name, campaign_id, campaign_profiles):
+    """A supplied source index must support the reported activity in its store."""
+    if campaign_id in _BLANK:
+        return campaign_profiles.get(("name", stores._look(name)), set())
+    if name in _BLANK:
+        return campaign_profiles.get(("id", campaign_id), set())
+    return campaign_profiles.get(("pair", f"{campaign_id}:{stores._look(name)}"), set())
+
+
+def _findings(text, roster, names, profiles, campaign_profiles=None):
     aliases, allowed = _alias_index(roster, names, profiles)
     blocks = workbook.blocks(text)
     campaign_rows, store_rows, notes = [], [], []
@@ -157,7 +175,7 @@ def _findings(text, roster, names, profiles):
             continue
         _, title, headers, rows = part
         columns = _columns(headers)
-        detailed_headers, detailed_rows = _without_people(headers, rows)
+        detailed_headers, detailed_rows = _without_routing_columns(headers, rows)
         if not _STORE_KEYS & columns.keys():
             if detailed_headers:
                 notes.append(("table", title, detailed_headers, detailed_rows))
@@ -166,7 +184,13 @@ def _findings(text, roster, names, profiles):
         for row, detailed in zip(rows, detailed_rows):
             name = _value(columns, row, _STORE)
             profile = _value(columns, row, _PROFILE)
-            pid = _match(name, profile, aliases, allowed)
+            evidence = None
+            campaign_id = _value(columns, row, _CAMPAIGN_ID)
+            if is_campaign and campaign_profiles is not None:
+                campaign_name = _value(columns, row, _CAMPAIGN_NAME)
+                evidence = _campaign_scope(campaign_name, campaign_id, campaign_profiles)
+            pid = _match(name, profile, aliases, allowed, evidence=evidence,
+                         require_unique=evidence is not None and campaign_id in _BLANK)
             name = names.get(pid, roster[pid]["name"]) if pid else name
             activity = _value(columns, row, _CAMPAIGN)
             issue = _value(columns, row, _ISSUE)
@@ -307,7 +331,7 @@ def _campaign_evidence(grouped):
     # same store and exact name identify a single campaign in this report.
     campaigns_by_id = defaultdict(list)
     for (pid, name), group in grouped.items():
-        keyed = [(_value(_columns(item.headers), item.row, ("campaignid", "广告活动id", "活动id")), item)
+        keyed = [(_value(_columns(item.headers), item.row, _CAMPAIGN_ID), item)
                  for item in group]
         ids = {cid for cid, _ in keyed if cid not in _BLANK}
         for cid, item in keyed:
@@ -591,24 +615,28 @@ def _private_copies(title, roster, names, directory, allowed, groups, owner_name
     return result
 
 
-def prepare(text, *, title, roster, names, directory, profiles):
+def prepare(text, *, title, roster, names, directory, profiles, campaign_profiles=None):
     """Group proven directory mappings and keep the model's prose below the data."""
     profiles = [pid for pid in profiles if stores.monitored(directory, str(pid))]
-    findings, notes, aliases, allowed = _findings(text, roster, names, profiles)
+    findings, notes, aliases, allowed = _findings(text, roster, names, profiles, campaign_profiles)
     affected = {item.pid for item in findings if item.pid is not None and _has_alert(item)}
     details, appendix = _note_layout(notes, findings, aliases, allowed)
     summary = _overview(findings)
-    groups, owner_names = {}, {None: stores.UNMAPPED}
+    groups, owner_names = {}, {None: stores.UNMAPPED, _UNRESOLVED: _UNRESOLVED}
     for finding in findings:
-        owners = stores.operators(directory, finding.pid) if finding.pid else []
+        if finding.pid is None:
+            groups.setdefault(_UNRESOLVED, []).append(finding)
+            continue
+        owners = stores.operators(directory, finding.pid)
         for owner in owners or [{"open_id": None, "name": stores.UNMAPPED}]:
             uid = owner["open_id"]
             name = stores.clean_name(owner["name"])
             if name and not name.startswith("ou_"):
                 owner_names.setdefault(uid, name)
             groups.setdefault(uid, []).append(finding)
-    if None in groups:
-        groups[None] = groups.pop(None)
+    for unassigned in (None, _UNRESOLVED):
+        if unassigned in groups:
+            groups[unassigned] = groups.pop(unassigned)
 
     values, labels, scopes = [], [], []
     for owner, items in groups.items():

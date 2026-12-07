@@ -1,5 +1,6 @@
 """The daily report's 环比 column must agree with the 当日 and 前一日 values of its own row."""
 from jx_alert.reports import figures
+from jx_alert.sparkx import stores
 
 # The company table of a live flash run (Nov 2026): every change adds up except 广告花费.
 LIVE = """对比日 2026-11-22：19 家店铺中 13 家有广告花费，金额均为 USD。
@@ -66,6 +67,53 @@ def test_the_store_table_is_led_by_the_figures_the_owner_reads_first():
     assert figures.arrange_store_table(text) == text  # already in order: unchanged
     site = "| 站点 | 总销售额 | 广告花费 |\n|---|---|---|\n| 美国 | $1 | $2 |"
     assert figures.arrange_store_table(site) == site  # only the store table is arranged
+
+
+def test_daily_operators_use_confirmed_store_ids_and_never_the_model_label():
+    roster = {
+        "101": {"name": "香港川页", "country": "US"},
+        "102": {"name": "香港川页", "country": "CA"},
+        "201": {"name": "另外一家", "country": "US"},
+    }
+    directory = {"profiles": {
+        "101": {"monitored": True, "operators": [{"open_id": "ou_stephen", "name": "Stephen | 广告"}]},
+        "102": {"monitored": False, "operators": [{"open_id": "ou_other", "name": "站点另有运营"}]},
+    }}
+    content = (
+        "| 站点 | 广告花费 |\n|---|---|\n| 美国 | $120 |\n\n"
+        "| 店铺 | 店铺ID | 广告花费 | 对应运营 |\n|---|---|---|---|\n"
+        "| 香港川页 | `101` | $60 | 未映射运营 |\n"
+        "| 香港川页 | — | $30 | 猜测的名字 |\n"
+        "| 香港川页 | 102 | $15 | Stephen |\n"
+        "| 香港川页 | 201 | $10 | Stephen |\n"
+        "| 另外一家 | 201 | $5 | 猜测的名字 |"
+    )
+    options = {"roster": roster, "names": stores.display_names(roster), "profiles": set(roster),
+               "directory": directory}
+    actual = figures.settle_store_operators(content, observed_profiles={"101", "201"}, **options)
+    assert actual == (
+        "| 站点 | 广告花费 |\n|---|---|\n| 美国 | $120 |\n\n"
+        "| 店铺 | 广告花费 | 运营 |\n|---|---|---|\n"
+        "| 香港川页 | $60 | Stephen ｜ 广告 |\n"
+        "| 香港川页 | $30 | Stephen ｜ 广告 |\n"
+        "| 香港川页 | $15 | 待核对店铺 |\n"
+        "| 香港川页 | $10 | 待核对店铺 |\n"
+        "| 另外一家 | $5 | 未映射运营 |"
+    )
+    legacy = figures.settle_store_operators(content, **options)
+    assert "| 香港川页 | $30 | 待核对店铺 |" in legacy
+    assert "| 香港川页 | $15 | 待核对店铺 |" in legacy
+
+
+def test_daily_ambiguous_operators_remain_pending_and_missing_column_is_added():
+    roster = {"101": {"name": "香港川页", "country": "US"}, "102": {"name": "香港川页", "country": "CA"}}
+    text = "| 店铺 | 广告花费 |\n|---|---|\n| 香港川页 | $50 |"
+    args = {"roster": roster, "names": stores.display_names(roster), "profiles": roster,
+            "directory": {"profiles": {}}}
+    for evidence in ({"101", "102"}, set(), None):
+        assert figures.settle_store_operators(text, observed_profiles=evidence, **args) == (
+            "| 店铺 | 广告花费 | 运营 |\n|---|---|---|\n| 香港川页 | $50 | 待核对店铺 |"
+        )
 
 
 def test_a_wrong_number_that_is_also_a_table_figure_is_left_in_the_text():

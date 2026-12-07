@@ -552,6 +552,25 @@ def test_a_long_report_is_split_and_only_the_first_card_mentions(settings, sessi
         assert group[1].idempotency_key.endswith(":1")
 
 
+def test_hourly_uses_current_operator_and_switch_after_analysis(settings, session_factory):
+    enable(settings, hourly={"to_group": False, "to_lead": False, "to_operators": True})
+    map_operators(settings, {"101": ("ou_op1", "旧运营"), "102": ("ou_op2", "停用店运营")})
+
+    def changed(*args, **kwargs):
+        map_operators(settings, {"101": ("ou_op2", "新运营")})
+        directory = stores.load(settings)
+        stopped = {**directory["profiles"]["102"], "monitored": False}
+        stores.save(settings, {"102": stopped}, directory["revision"])
+        return lane_result("hourly")
+
+    with session_factory() as db:
+        result = lanes.run_hourly(db, settings, now=HOUR, runner=changed)
+        assert result["status"] == "QUEUED"
+        assert routes(db) == [("jx_hourly_operator", "ou_op2", [])]
+        assert "Campaign 9002" in plain_text(rows(db)[0].payload["card"])
+        assert "Campaign 9001" not in plain_text(rows(db)[0].payload["card"])
+
+
 def test_hourly_monitor_alerts_each_campaign_category_once_per_day(settings, session_factory):
     map_operators(settings, {"102": ("ou_op2", "高爽")})
     start = HOUR - timedelta(hours=2)  # 12:05 Beijing; every run below is on 2026-11-23 in Los Angeles

@@ -32,7 +32,7 @@ from sqlalchemy.orm import Session
 
 from jx_alert.ai.deepseek import DeepSeekError
 from jx_alert.notifications.cards import simple_card
-from jx_alert.reports import archive, cards, recipients, review, review_paging, tasks, workbook
+from jx_alert.reports import archive, cards, figures, recipients, review, review_paging, tasks, workbook
 from jx_alert.reports import settings as lane_settings
 from jx_alert.sparkx import stores as directory_module
 from jx_alert.sparkx.client import SparkXError
@@ -410,7 +410,14 @@ def _names(result):
 
 def _review_layout(result, directory, names, title):
     return review.prepare(result["content"], title=title, roster=result["roster"], names=names,
-                          directory=directory, profiles=result["profiles"])
+                          directory=directory, profiles=result["profiles"],
+                          campaign_profiles=result.get("campaign_profiles"))
+
+
+def _daily_content(result, directory, names):
+    return figures.settle_store_operators(result["content"], roster=result["roster"], names=names,
+                                          profiles=result["profiles"], directory=directory,
+                                          observed_profiles=result.get("observed_profiles"))
 
 
 def _review_notice():
@@ -553,7 +560,8 @@ def queue_morning_lane(db, settings, lane, *, now, runner=None):
         if not ids and (layout.affected_profiles or not plans):
             return _skip_morning_no_recipient(db, lane, now, day, jobs, started_timer)
     else:
-        content = result["content"]
+        directory = directory_module.load(settings)
+        content = _daily_content(result, directory, names)
         values = cards.report_cards(title, content, color=color)
         responsible = recipients.responsible(directory, set(result["stores"]), names)
         lead_values = cards.with_operator_line(values, cards.operator_line(*responsible))
@@ -637,7 +645,8 @@ def run_hourly(db, settings, *, now, runner=None):
         failure = _failure(exc)
         _receipt(db, "hourly", "FAILED", now, slot=slot, **failure)
         return {"status": "FAILED", **failure}
-    findings = result["findings"]
+    directory = directory_module.load(settings)
+    findings = [item for item in result["findings"] if directory_module.monitored(directory, item["pid"])]
     names, operators = _labels(result, directory)
     extra = {"jx_slot": slot, "jx_marketplace_day": marketplace_day}
     ids, alerted, files = [], set(), []
@@ -718,16 +727,18 @@ def preview(settings, lane, *, now, db, runner=None, config=None):
     if lane == "hourly":
         alerted = frozenset(alerted_today(db, tasks.marketplace_now(now).date().isoformat()))
     result = _run(settings, lane, config, now=now, directory=directory, db=db, runner=runner, alerted=alerted)
-    info = {"profiles": len(result["profiles"]), **_summary(result)}
+    directory = directory_module.load(settings)
+    info = {"profiles": len(result["profiles"]), "directory_revision": directory.get("revision"), **_summary(result)}
     names = _names(result)
     if lane == "hourly":
         _, operators = _labels(result, directory)
-        value = cards.hourly_card(result["findings"], day=result["day"], time=result["time"], names=names,
+        findings = [item for item in result["findings"] if directory_module.monitored(directory, item["pid"])]
+        value = cards.hourly_card(findings, day=result["day"], time=result["time"], names=names,
                                   operators=operators)
-        affected = {item["pid"] for item in result["findings"]}
-        book = alerts_book(result, result["findings"], names, operators, now,
+        affected = {item["pid"] for item in findings}
+        book = alerts_book(result, findings, names, operators, now,
                            responsible=recipients.responsible(directory, affected, names)) if value else None
-        return ([value] if value else []), {**info, "day": result["day"], "findings": len(result["findings"]),
+        return ([value] if value else []), {**info, "day": result["day"], "findings": len(findings),
                                             "dropped": result.get("dropped", 0), "note": result.get("note"),
                                             "audience": _audience(settings, directory, affected, names),
                                             "workbook": book}
@@ -742,6 +753,7 @@ def preview(settings, lane, *, now, db, runner=None, config=None):
         comparison = {**_review_comparison(result), "review_pages": layout.labels}
         affected = set(layout.affected_profiles)
     else:
+        content = _daily_content(result, directory, names)
         values = cards.report_cards(title, content, color=color)
         responsible = recipients.responsible(directory, affected, names)
         comparison = {}

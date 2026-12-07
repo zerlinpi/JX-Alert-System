@@ -17,7 +17,7 @@ from jx_alert.ai.deepseek import DeepSeekError
 from jx_alert.reports import coverage, figures, intraday
 from jx_alert.sparkx import skills as skill_store
 from jx_alert.sparkx import stores as directory_module
-from jx_alert.sparkx.client import SparkXError, run
+from jx_alert.sparkx.client import SparkXError, pid as source_profile_id, run
 
 _LOG = logging.getLogger(__name__)
 CATEGORIES = {"high_spend_no_conversion": "高花费无转化", "high_spend_low_conversion": "高花费低转化",
@@ -126,7 +126,8 @@ _REVIEW_PERIOD_RULES = (
     "核对统计日和前 7 日每天从午夜至截止小时的整点均有返回，按上面的 hour 筛选，使用同一批已授权店铺。"
     "这里验证的是监控店铺合计的小时覆盖；单店或活动没有来源行时不能据此当成零。"
     "随后对候选 campaign 查询同口径的花费、点击、曝光等指标，仍须使用 timeGranularity=hourly 和同一 hour 筛选。"
-    "候选聚合可省略 select 的 hour 字段以节省返回行，保留 campaign ID。"
+    "候选聚合可省略 select 的 hour 字段以节省返回行，保留 profile.profileId_、campaign.campaignId_、"
+    "campaign.campaignName_。"
     "表头如写「前7日日均」，含义为每天 00:00 到同一截止小时的日均，不能用整日数据或昨日日报替代。"
     "前 7 日花费、点击、曝光、广告订单、广告销量和广告销售额的日均值 = 对应七日同时段合计 ÷ 7。"
     "当日和前 7 日 ACOS、CVR、CPC、ROAS 分别用各期间合计分子 ÷ 合计分母重算，不对日比率求平均；"
@@ -137,12 +138,14 @@ _REVIEW_PERIOD_RULES = (
 )
 
 _REVIEW_LAYOUT_RULES = (
-    "展示用的固定格式：每个活动一行，活动表用「店铺」和「Campaign」列。店铺列只填目录中的准确简称；"
-    "活动名照录，问题分类单独写为表前小标题或表内的「异常」列。全店零曝光用带「店铺」列的表格。"
+    "展示用的固定格式：每个活动一行，活动表必须含「店铺」「店铺ID」「Campaign」「活动ID」列。"
+    "店铺列写目录中的准确简称，店铺ID和活动ID照录同一条工具结果的 profileId 和 campaignId，"
+    "ID 原样写数字，不加省略号。重名店铺按 ID 分开。活动名照录，问题分类写在表前小标题或表内的「异常」列。"
+    "店铺汇总和全店零曝光表也要有「店铺ID」。"
     "按问题分类输出活动表，放量机会单独标明。汇总和补充说明放表格之后，不在开头重复列运营名单。"
     "复盘概览由系统根据异常活动明细生成。花费、广告销售额、广告订单和 ACOS 各列只填相应数字或「—」，"
     "机会与店铺汇总分开列出，不撰写全局套话。需要补充店铺原因时每家单列"
-    "「- 店铺准确简称：说明」，每店一至三句，写具体活动、本期和基准数字，以及可核查的原因；"
+    "「- 店铺准确简称（店铺ID）：说明」，每店一至三句，写具体活动、本期和基准数字，以及可核查的原因；"
     "把数据事实和待核查的判断分开，单项指标或产品历史不能直接证明原因。"
     "活动动作写在表格建议列，保留具体出价或预算，但不要重复另列；放量机会不写进异常说明。"
     "比较数据齐全且没有可列出的异常或机会明细时，只输出「JX_STORES: 无」。"
@@ -155,6 +158,8 @@ def task_message(lane, config, *, now, monitored, alerted=(), review_window=None
     if lane == "daily":
         return ("【定时任务 · 08:30 广告日报】\n"
                 f"统计日：{dates['report_date']}（美西已结束的完整日）；对比日：{dates['previous_date']}。\n"
+                "按店铺列出的表格在店铺列后附上「店铺ID」，使用此行 SparkX 返回的 profileId 数字原值。"
+                "重名店铺按店铺ID分开，运营栏由系统核对。\n"
                 + _scope(monitored) + "\n" + _OUTPUT + "\n" + _stores_line(lane) + "\n\n" + TASK_LABEL + "\n"
                 + prompt_text(lane, config))
     if lane == "review":
@@ -185,6 +190,8 @@ def task_message(lane, config, *, now, monitored, alerted=(), review_window=None
             "提醒规则（金额 USD，广告订单 = Conversions）：\n" + rules + "\n"
             f"今天已经提醒过、本次不要再列出的（profileId:campaignId:类型）：{seen}\n"
             "可以用 get_ads_perf 的 filters 按花费、订单直接过滤，减少返回行数。\n"
+            "用 get_ads_perf 查询美西当天 campaign，明确传 profileIds，select 包含 profile.profileId_、"
+            "campaign.campaignId_ 和 campaign.campaignName_，每条提醒的店铺与活动 ID 必须来自同一条返回记录。\n"
             "最终回答只输出一个 JSON 对象，不要任何其他文字或代码块，格式："
             '{"marketplace_date":"YYYY-MM-DD","findings":[{"profile_id":123,"campaign_id":"456",'
             '"campaign_name":"…","category":"high_spend_no_conversion","spend":31.2,"clicks":20,"orders":0,'
@@ -240,22 +247,51 @@ def _consistent(category, row, config):
     return spend < high and orders >= config["min_orders_good"] and acos is not None and acos <= config["acos_good"]
 
 
-def hourly_findings(value, summary, *, monitored, config, alerted):
+def _observed_hourly_campaigns(summary, day, monitored):
+    """Match an activity to its requested store in a SparkX row for the current Pacific day."""
+    campaigns = {}
+    calls = zip(summary.get("tools_used") or (), summary.get("requests") or (), summary.get("evidence") or ())
+    for tool, request, text in calls:
+        if (tool != coverage.TOOL or not isinstance(request, dict) or request.get("factEntity") != "campaign"
+                or not isinstance(request.get("profileIds"), list)):
+            continue
+        start = coverage._day(request.get("dateStart"))
+        end = coverage._day(request.get("dateEnd"))
+        if start is None or end is None or not start <= day <= end:
+            continue
+        requested = {source_profile_id(profile) for profile in request["profileIds"]} & monitored
+        rows, _ = coverage._result(text)
+        for row in rows or ():
+            source_day = coverage._day(row.get("date")) if "date" in row else (day if start == end else None)
+            profile = source_profile_id(row.get("profileId"))
+            campaign = row.get("campaignId")
+            if profile not in requested or source_day != day or type(campaign) not in (int, str):
+                continue
+            key = profile, str(campaign).strip()
+            name = row.get("campaignName")
+            if isinstance(name, str) and name.strip():
+                campaigns[key] = name.strip()
+            else:
+                campaigns.setdefault(key, None)
+    return campaigns
+
+
+def hourly_findings(value, summary, *, day, monitored, config, alerted):
     """Validated, new findings; rows that cannot be traced to SparkX or break the rules are dropped."""
     rows = value.get("findings")
     if not isinstance(rows, list):
         raise ValueError("findings must be a list")
+    campaigns = _observed_hourly_campaigns(summary, day, monitored)
     kept, dropped, keys = [], 0, set()
     for item in rows[:300]:
         try:
             pid = str(item["profile_id"])
             cid = str(item["campaign_id"]).strip()
             category = item["category"]
-            if (pid not in monitored or category not in CATEGORIES or not re.fullmatch(r"[0-9A-Za-z_-]{1,40}", cid)
-                    or not agent.evidence_contains(summary, cid)):
+            if ((pid, cid) not in campaigns or category not in CATEGORIES or not re.fullmatch(r"[0-9A-Za-z_-]{1,40}", cid)):
                 raise ValueError("untraceable")
             row = {"pid": pid, "campaign_id": cid, "category": category,
-                   "campaign": str(item.get("campaign_name") or cid)[:120],
+                   "campaign": str(campaigns[(pid, cid)] or item.get("campaign_name") or cid)[:120],
                    "spend": _number(item.get("spend")), "clicks": _number(item.get("clicks")),
                    "orders": _number(item.get("orders")), "sales": _number(item.get("sales"), optional=True),
                    "acos": _number(item.get("acos"), optional=True), "cvr": _number(item.get("cvr"), optional=True),
@@ -387,8 +423,9 @@ def run_lane(settings, lane, config, *, now, directory, alerted=frozenset(), on_
             value = parse_json(summary["content"])
         except ValueError:
             value = _repair_json(client, summary["content"])
-        findings, dropped = hourly_findings(value, summary, monitored=monitored, config=config, alerted=alerted)
         local = marketplace_now(now)
+        findings, dropped = hourly_findings(value, summary, day=local.date(), monitored=monitored,
+                                            config=config, alerted=alerted)
         result.update(findings=findings, dropped=dropped, note=str(value.get("note") or "")[:200],
                       day=local.date().isoformat(), time=f"{local:%H:%M}")
         if dropped:
@@ -401,6 +438,8 @@ def run_lane(settings, lane, config, *, now, directory, alerted=frozenset(), on_
     stopped = []
     if lane == "daily" and text:
         text, stopped = settle_daily(text, summary, monitored=monitored, roster=context["roster"], dates=dates)
+        observed, _ = coverage.observe(summary, "campaign", dates["report_date"], monitored)
+        result["observed_profiles"] = set(observed)
     if not text:
         if lane == "review":
             if not _EMPTY_REVIEW.fullmatch((summary.get("content") or "").strip()):
@@ -416,7 +455,8 @@ def run_lane(settings, lane, config, *, now, directory, alerted=frozenset(), on_
     if lane == "review":
         result["previous_window"] = [value.isoformat() for value in dates["previous_window"]]
         result.update(cutoff_hour=dates["cutoff_hour"], as_of=dates["as_of"].isoformat(),
-                      hours_checked_at=dates["hours_checked_at"])
+                      hours_checked_at=dates["hours_checked_at"],
+                      campaign_profiles=intraday.campaign_profiles(summary, dates, monitored))
     return result
 
 

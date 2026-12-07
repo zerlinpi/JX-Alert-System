@@ -5,7 +5,7 @@ import json
 from zoneinfo import ZoneInfo
 
 from jx_alert.reports import coverage
-from jx_alert.sparkx import client
+from jx_alert.sparkx import client, stores
 
 BEIJING = ZoneInfo("Asia/Shanghai")
 PACIFIC = ZoneInfo("America/Los_Angeles")
@@ -148,3 +148,34 @@ def periods_observed(summary, dates, *, monitored=None):
         for page in range(1, last + 1):
             observed.update(pages[page][1])
     return cutoff > 0 and _continuous_cutoff(observed, first, day, cutoff) == cutoff
+
+
+def campaign_profiles(summary, dates, monitored):
+    """Index campaign identities observed within the review's exact hourly scope."""
+    first, before = dates["previous_window"]
+    day, cutoff = dates["report_date"], dates["cutoff_hour"]
+    found = {}
+    calls = zip(summary.get("tools_used") or (), summary.get("requests") or (), summary.get("evidence") or ())
+    for tool, arguments, body in calls:
+        if (tool != coverage.TOOL or not isinstance(arguments, dict) or arguments.get("factEntity") != "campaign"
+                or arguments.get("timeGranularity") != "hourly" or not isinstance(arguments.get("filters"), dict)
+                or arguments["filters"].get("hour") != {"<": cutoff}):
+            continue
+        start, end = coverage._day(arguments.get("dateStart")), coverage._day(arguments.get("dateEnd"))
+        if start is None or end is None or not (start == end == day or first <= start <= end <= before):
+            continue
+        profiles = arguments.get("profileIds")
+        requested = {client.pid(pid) for pid in profiles} if isinstance(profiles, list) else set()
+        if not requested or not requested <= monitored:
+            continue
+        rows, _ = coverage._result(body)
+        for row in rows or ():
+            pid, campaign = client.pid(row.get("profileId")), client.pid(row.get("campaignId"))
+            if pid not in requested or campaign is None:
+                continue
+            found.setdefault(("id", campaign), set()).add(pid)
+            name = row.get("campaignName")
+            if isinstance(name, str) and (key := stores._look(name)):
+                found.setdefault(("name", key), set()).add(pid)
+                found.setdefault(("pair", f"{campaign}:{key}"), set()).add(pid)
+    return found

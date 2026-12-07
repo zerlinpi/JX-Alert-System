@@ -12,6 +12,9 @@ Nov 26 2026): 广告花费, ACOS, TACOS, CPC, ROAS, CVR, whatever order the mode
 import itertools
 import re
 
+from jx_alert.reports import cards, review
+from jx_alert.sparkx import stores
+
 _POINTS = re.compile(r"个?百分点|pp|pt", re.IGNORECASE)
 _NUMBER = re.compile(r"([+\-−]?)\s*(\$?)\s*(\d[\d,]*)(?:\.(\d+))?")
 # The only 环比 cells that are checked: a signed number, optionally $ and a unit (「-14.4%」「+0.6 pt」「-$0.07」).
@@ -113,6 +116,39 @@ def arrange_store_table(text):
             row += 1
         return "\n".join(lines)
     return text
+
+
+def settle_store_operators(text, *, roster, names, profiles, directory, observed_profiles=None):
+    """Substitute the directory's operators and strip the internal profile ID column."""
+    monitored = {str(pid) for pid in profiles if stores.monitored(directory, str(pid))}
+    aliases, allowed = review._alias_index(roster, names, monitored)
+    evidence = None if observed_profiles is None else {str(pid) for pid in observed_profiles}
+    lines = text.split("\n")
+    for index in range(len(lines) - 1):
+        if not lines[index].strip().startswith("|") or not _SEPARATOR.match(lines[index + 1].strip()):
+            continue
+        headers = _cells(lines[index])
+        keys = [stores._look(cards._plain_cell(cell)) for cell in headers]
+        names_at = [position for position, key in enumerate(keys) if key in review._STORE]
+        ids_at = [position for position, key in enumerate(keys) if key in review._PROFILE]
+        operators_at = [position for position, key in enumerate(keys) if key in review._OPERATOR]
+        if len(names_at) != 1 or not ("广告花费" in keys or ids_at or operators_at):
+            continue
+        visible = [position for position in range(len(headers)) if position not in ids_at + operators_at]
+        lines[index] = "|" + "|".join([*(headers[position] for position in visible), " 运营 "]) + "|"
+        lines[index + 1] = "|" + "---|" * (len(visible) + 1)
+        for row in range(index + 2, len(lines)):
+            if not lines[row].strip().startswith("|"):
+                break
+            cells = _cells(lines[row]) + [" — "] * len(headers)
+            store_name = cards._plain_cell(cells[names_at[0]])
+            profile_ids = {cards._plain_cell(cells[position]) for position in ids_at} - review._BLANK
+            pid = review._match(store_name, next(iter(profile_ids), "—"), aliases, allowed,
+                                evidence=evidence) if len(profile_ids) <= 1 else None
+            operator = stores.operator_label(directory, pid) if pid is not None else "待核对店铺"
+            lines[row] = "|" + "|".join([*(cells[position] for position in visible),
+                                          f" {operator.replace('|', '｜')} "]) + "|"
+    return "\n".join(lines)
 
 
 def check_changes(text):

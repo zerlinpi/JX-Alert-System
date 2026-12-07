@@ -233,6 +233,51 @@ def test_live_preview_runs_in_the_background_and_is_read_only(console, session_f
     assert console.get("/console/api/reports/preview", params={"job": "missing"}).status_code == 404
 
 
+def test_mapping_change_expires_old_preview_and_blocks_its_test_send(console, settings, session_factory, drafts):
+    from jx_alert.notifications.outbox import NotificationOutbox
+
+    headers = login(console)
+    path = "/console/api/reports/preview"
+    old = console.post(path, json={"lane": "review"}, headers=headers).json()["job"]
+    initial = wait_for(console, old)
+    assert initial["status"] == "done" and "未映射运营" in initial["result"]["text"]
+
+    directory = stores.load(settings)
+    stores.save(settings, {"101": {"monitored": True, "operators": [
+        {"open_id": "ou_stephen", "name": "Stephen"}]}}, directory["revision"])
+
+    assert console.get(path, params={"lane": "review"}).json() == {"job": None, "status": None}
+    stale = console.get(path, params={"job": old}).json()
+    assert stale["status"] == "failed" and stale["result"] is None and "重新生成" in stale["error"]
+    send = console.post("/console/api/reports/test-send", headers=headers,
+                        json={"job": old, "to_group": False, "to_lead": True, "mention": False})
+    assert send.status_code == 409 and "重新生成" in send.json()["error"]
+    with session_factory() as db:
+        assert db.query(NotificationOutbox).count() == 0
+
+    current = console.post(path, json={"lane": "review"}, headers=headers).json()
+    assert current["job"] != old and not current["reused"]
+    assert "Stephen" in wait_for(console, current["job"])["result"]["text"] and len(drafts) == 2
+
+
+def test_preview_caches_revision_used_to_render_after_analysis(console, settings, gate, drafts):
+    headers = login(console)
+    path = "/console/api/reports/preview"
+    gate.clear()
+    running = console.post(path, json={"lane": "review"}, headers=headers).json()
+    assert running["status"] == "running"
+
+    directory = stores.load(settings)
+    stores.save(settings, {"101": {"monitored": True, "operators": [
+        {"open_id": "ou_stephen", "name": "Stephen"}]}}, directory["revision"])
+    gate.set()
+
+    completed = wait_for(console, running["job"])
+    assert completed["status"] == "done" and "Stephen" in completed["result"]["text"]
+    current = console.post(path, json={"lane": "review"}, headers=headers).json()
+    assert current["job"] == running["job"] and current["reused"] and len(drafts) == 1
+
+
 def test_reopening_a_running_preview_follows_it_instead_of_starting_another(console, drafts, gate):
     headers = login(console)
     gate.clear()  # DeepSeek is still working

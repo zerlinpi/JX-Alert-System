@@ -384,9 +384,3 @@ async def run_task(settings, client, *, token, messages_for, now, directory, max
                                  skills_index=skills_index, max_tool_calls=max_tool_calls, max_rounds=max_rounds,
                                  max_tokens=max_tokens, write_gate=write_gate)
         return summary, context
-
-
-def evidence_contains(summary, value):
-    """True when a SparkX result returned this exact token (used to reject invented campaign IDs)."""
-    needle = str(value)
-    return bool(needle) and any(needle in text for text in summary.get("evidence", []))

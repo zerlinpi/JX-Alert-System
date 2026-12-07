@@ -115,7 +115,7 @@ def test_review_pins_same_hour_comparison_across_months_and_custom_prompts():
     custom = "近 7 日对比前 7 日；按 ACOS 排序"
     message = tasks.task_message("review", {"prompt": custom}, now=now, monitored={"101"})
     assert "2026-11-30（美西当日 00:00 至 16:00 前）" in message
-    assert "每个活动一行，活动表用「店铺」和「Campaign」列" in message
+    assert "活动表必须含「店铺」「店铺ID」「Campaign」「活动ID」列" in message
     assert "汇总和补充说明放表格之后" in message and "不要重复另列" in message
     assert "数据事实和待核查的判断分开" in message
     assert message.endswith(custom)
@@ -241,6 +241,7 @@ def test_hourly_task_carries_the_thresholds_and_what_was_already_alerted():
     assert "美西今天：2026-11-23，当前美西时间 22:05" in text
     assert "花费 ≥ $30 且广告订单 = 0" in text and "点击 ≥ 15" in text and "ACOS ≤ 20%" in text
     assert "101:9:low_spend_no_conversion" in text and '"findings"' in text
+    assert "profile.profileId_" in text and "同一条返回记录" in text
 
 
 def test_the_review_store_line_is_removed_and_limited_to_monitored_stores():
@@ -257,8 +258,18 @@ def test_json_answers_may_be_fenced():
         tasks.parse_json("没有 JSON")
 
 
+def _hourly_query(**changes):
+    return {"factEntity": "campaign", "profileIds": [101, 102],
+            "dateStart": "2026-11-23", "dateEnd": "2026-11-23", **changes}
+
+
+def _hourly_evidence(*, rows=ROWS, tool="get_ads_perf", **request):
+    return {"tools_used": [tool], "requests": [_hourly_query(**request)],
+            "evidence": [json.dumps({"data": {"rows": rows}})]}
+
+
 def test_hourly_findings_must_be_traceable_consistent_and_new():
-    summary = {"evidence": [json.dumps(ROWS)]}
+    summary = _hourly_evidence()
     value = {"findings": [
         {"profile_id": 102, "campaign_id": "9001", "campaign_name": "SP-Auto", "category": "high_spend_no_conversion",
          "spend": 41.2, "clicks": 28, "orders": 0, "sales": 0, "acos": None, "cvr": 0, "suggestion": "降价"},
@@ -270,13 +281,31 @@ def test_hourly_findings_must_be_traceable_consistent_and_new():
          "orders": 0},                                                   # store not monitored
         {"profile_id": 101, "campaign_id": "9002", "category": "low_spend_no_conversion", "spend": 12.5, "clicks": 19,
          "orders": 0}]}
-    kept, dropped = tasks.hourly_findings(value, summary, monitored={"101", "102"}, config=HOURLY,
+    day = date(2026, 11, 23)
+    kept, dropped = tasks.hourly_findings(value, summary, day=day, monitored={"101", "102"}, config=HOURLY,
                                           alerted={"101:9002:low_spend_no_conversion"})
     assert [(row["pid"], row["campaign_id"], row["category"]) for row in kept] == [
         ("102", "9001", "high_spend_no_conversion")]
     assert dropped == 3 and kept[0]["campaign"] == "SP-Auto"
     with pytest.raises(ValueError):
-        tasks.hourly_findings({"findings": "none"}, summary, monitored={"101"}, config=HOURLY, alerted=set())
+        tasks.hourly_findings({"findings": "none"}, summary, day=day, monitored={"101"}, config=HOURLY, alerted=set())
+
+
+@pytest.mark.parametrize("source", [
+    {"profileIds": [101]},  # Response mentions another account than the request.
+    {"profileIds": []},
+    {"tool": "get_entity_metadata"},
+    {"factEntity": "productAd"},
+    {"dateStart": "2026-11-22", "dateEnd": "2026-11-22"},
+    {"dateStart": "2026-11-22"},  # A range response with no row date is not a daily value.
+    {"rows": [{**ROWS[0], "date": "2026-11-22"}]},
+])
+def test_hourly_evidence_requires_the_same_date_and_a_store_in_the_campaign_request(source):
+    value = {"findings": [
+        {"profile_id": 102, "campaign_id": "9001", "category": "high_spend_no_conversion", "spend": 41.2,
+         "clicks": 28, "orders": 0}]}
+    assert tasks.hourly_findings(value, _hourly_evidence(**source), day=date(2026, 11, 23),
+                                 monitored={"101", "102"}, config=HOURLY, alerted=set()) == ([], 1)
 
 
 def test_daily_run_lets_deepseek_query_sparkx_with_the_servers_own_tools(monkeypatch, settings):
@@ -348,18 +377,22 @@ def test_a_daily_report_without_the_store_line_asks_which_stores_it_flags(monkey
     assert "须知" in client.requests[-1]["system"] and client.requests[-1]["json"] is True
 
 
-def test_hourly_run_drops_rows_that_sparkx_never_returned(monkeypatch, settings):
+def test_hourly_run_drops_unknown_campaigns_and_cross_store_matches(monkeypatch, settings):
     install(monkeypatch, FakeSparkX(rows={"campaign": ROWS}), agent)
     answer = {"marketplace_date": "2026-11-23", "findings": [
-        {"profile_id": 102, "campaign_id": "9001", "campaign_name": "SP-Auto", "category": "high_spend_no_conversion",
+        {"profile_id": 102, "campaign_id": "9001", "campaign_name": "模型改写名", "category": "high_spend_no_conversion",
          "spend": 41.2, "clicks": 28, "orders": 0, "acos": None, "cvr": 0, "suggestion": "否定无关搜索词"},
+        {"profile_id": 101, "campaign_id": "9001", "category": "high_spend_no_conversion", "spend": 41.2, "clicks": 28,
+         "orders": 0},
         {"profile_id": 101, "campaign_id": "4242", "category": "high_spend_no_conversion", "spend": 90, "clicks": 40,
          "orders": 0}]}
-    client = ScriptedDeepSeek([reply(calls=[("get_ads_perf", {"factEntity": "campaign"})]),
+    client = ScriptedDeepSeek([reply(calls=[("get_ads_perf", _hourly_query())]),
                                reply("```json\n" + json.dumps(answer) + "\n```")])
     result = tasks.run_lane(settings, "hourly", HOURLY, now=HOUR, directory=stores.load(settings),
                             client_factory=lambda s: client)
-    assert [row["campaign_id"] for row in result["findings"]] == ["9001"] and result["dropped"] == 1
+    assert [(row["pid"], row["campaign_id"], row["campaign"]) for row in result["findings"]] == [
+        ("102", "9001", "SP-Auto")]
+    assert result["dropped"] == 2
     assert result["day"] == "2026-11-23" and result["time"] == "22:05"
 
 

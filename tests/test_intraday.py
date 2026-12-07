@@ -146,3 +146,27 @@ def test_postflight_evidence_respects_pacific_clock_changes(transition, missing,
     assert intraday.periods_observed(_summary(_evidence(day.isoformat(), day.isoformat(), current),
                                                _evidence(first.isoformat(), transition.isoformat(), before)),
                                      dates) is expected
+
+
+def test_campaign_owner_evidence_requires_hourly_date_filter_and_requested_profiles():
+    dates = intraday.review_dates(datetime(2026, 12, 4, 0, 30, tzinfo=timezone.utc))
+    dates["cutoff_hour"] = 14
+    args, _ = _evidence("2026-12-03", "2026-12-03", [], profileIds=[101])
+    rows = [{"profileId": 101, "campaignId": 9001, "campaignName": "品牌 - 广告"},
+            {"profileId": 102, "campaignId": 9002, "campaignName": "未请求店铺"},
+            {"profileId": 101, "campaignName": "无法验证活动"}]
+    body = json.dumps({"data": {"rows": rows}, "meta": {"hasNextPage": True}})
+    incorrect = json.dumps({"data": {"rows": [
+        {"profileId": 101, "campaignId": 9500, "campaignName": "范围外活动"}]}})
+    summary = _summary(
+        (args, body),
+        ({**args, "timeGranularity": "daily"}, incorrect),
+        ({**args, "filters": {"hour": {"<": 15}}}, incorrect),
+        ({**args, "dateStart": "2026-11-24", "dateEnd": "2026-11-24"}, incorrect),
+        ({**args, "profileIds": [101, 999]}, incorrect),
+    )
+    assert intraday.campaign_profiles(summary, dates, {"101", "102"}) == {
+        ("id", "9001"): {"101"},
+        ("name", "品牌广告"): {"101"},
+        ("pair", "9001:品牌广告"): {"101"},
+    }
