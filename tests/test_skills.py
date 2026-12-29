@@ -131,6 +131,60 @@ def test_status_reports_outdated_skills(settings):
                                                        "sparkx-edit-ads", "sparkx-promo-prep", "sparkx-query-market-data"]
 
 
+@pytest.mark.parametrize("result", ["ok", "unavailable", "redirect", "invalid", "oversized", "timeout"])
+def test_manual_check_uses_pinned_contents_api_when_raw_is_unreachable(settings, result):
+    initial = install_fake(settings)
+    weekly = "sparkx-weekly-ads-report"
+    skills.save_choices(settings, [weekly], skills.choices(settings)["revision"])
+    before = skills.choices(settings)
+    head = "d" * 40
+    raw_url = skills.MANIFEST_URL.format(ref=head)
+    api_url = f"https://api.github.com/repos/SparkXAI/SparkXAI-MCP/contents/skills/manifest.json?ref={head}"
+    seen = []
+
+    def get(request):
+        assert request.method == "GET"
+        url = str(request.url)
+        seen.append(url)
+        if url == skills.MAIN_REF_URL:
+            return httpx.Response(200, json={"ref": "refs/heads/main", "object": {"type": "commit", "sha": head}})
+        if url == raw_url:
+            raise httpx.ConnectError("DNS unavailable", request=request)
+        assert url == api_url
+        assert request.headers["accept"] == "application/vnd.github.raw+json"
+        if result == "timeout":
+            raise httpx.ReadTimeout("timeout", request=request)
+        if result == "redirect":
+            return httpx.Response(302, headers={"Location": "https://unexpected.invalid/manifest.json"})
+        if result == "invalid":
+            return httpx.Response(200, content=b"{")
+        if result == "oversized":
+            # Valid JSON if size enforcement is missing.
+            return httpx.Response(200, content=json.dumps(MANIFEST).encode() + b" " * (512 * 1024))
+        return httpx.Response(503 if result == "unavailable" else 200, json={**MANIFEST, "release": "v1.4.0"})
+
+    view = skills.status(settings, check=True, transport=httpx.MockTransport(get))
+    assert seen == [skills.MAIN_REF_URL, raw_url, api_url]
+    if result == "ok":
+        assert view["error"] is None and view["latest"]["commit"] == head
+        assert view["latest"]["release"] == "v1.4.0" and view["latest"]["revision_changed"]
+    else:
+        assert view["error"] and view["latest"] is None
+    assert skills.installed(settings) == initial and skills.choices(settings) == before
+    states = {row["name"]: row["state"] for row in view["catalog"]}
+    assert states[weekly] == "off" and states["sparkx-edit-ads"] == "write_off"
+
+
+@pytest.mark.parametrize("ref", ["main", SHA[:12], SHA.upper()])
+def test_unpinned_manifest_never_retries_via_contents_api(ref):
+    def get(request):
+        assert str(request.url) == skills.MANIFEST_URL.format(ref=ref)
+        raise httpx.ConnectError("DNS unavailable", request=request)
+
+    with pytest.raises(skills.SkillsError):
+        skills.latest_manifest(ref=ref, transport=httpx.MockTransport(get))
+
+
 def test_official_updates_list_and_add_compatible_skills_without_changing_other_choices(settings):
     install_fake(settings)
     weekly, newer_read, unsupported = "sparkx-weekly-ads-report", "sparkx-new-read", "sparkx-new-unsupported"

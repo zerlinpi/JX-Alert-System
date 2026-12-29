@@ -36,7 +36,9 @@ _LOG = logging.getLogger(__name__)
 REPOSITORY = "SparkXAI/SparkXAI-MCP"
 ARCHIVE_URL = "https://codeload.github.com/SparkXAI/SparkXAI-MCP/tar.gz/{ref}"
 MANIFEST_URL = "https://raw.githubusercontent.com/SparkXAI/SparkXAI-MCP/{ref}/skills/manifest.json"
+MANIFEST_API_URL = f"https://api.github.com/repos/{REPOSITORY}/contents/skills/manifest.json"
 MAIN_REF_URL = f"https://api.github.com/repos/{REPOSITORY}/git/ref/heads/main"
+MAX_MANIFEST = 512 * 1024
 MAX_ARCHIVE = 40 * 1024 * 1024
 MAX_FILE = 1024 * 1024
 MAX_TOTAL = 24 * 1024 * 1024
@@ -355,14 +357,29 @@ def ensure(settings, *, transport=None):
     return installed(settings)
 
 
+def _read_manifest(client, url, **kwargs):
+    with client.stream("GET", url, **kwargs) as response:
+        if response.status_code != 200:
+            raise SkillsError(f"读取官方清单失败（GitHub 返回 {response.status_code}）。")
+        body = bytearray()
+        for chunk in response.iter_bytes():
+            if len(body) + len(chunk) > MAX_MANIFEST:
+                raise SkillsError("官方清单超过大小上限。")
+            body.extend(chunk)
+    return json.loads(body)
+
+
 def latest_manifest(*, ref="main", transport=None):
-    """The official manifest (for the console's update check)."""
+    """Check the same pinned version on GitHub's API if the raw host is unreachable."""
     try:
         with httpx.Client(timeout=20.0, follow_redirects=False, trust_env=False, transport=transport) as client:
-            response = client.get(MANIFEST_URL.format(ref=ref))
-        if response.status_code != 200 or len(response.content) > 512 * 1024:
-            raise SkillsError(f"读取官方清单失败（GitHub 返回 {response.status_code}）。")
-        return response.json()
+            try:
+                return _read_manifest(client, MANIFEST_URL.format(ref=ref))
+            except httpx.TransportError:
+                if not re.fullmatch(r"[0-9a-f]{40}", ref):
+                    raise
+                return _read_manifest(client, MANIFEST_API_URL, params={"ref": ref},
+                                      headers={"Accept": "application/vnd.github.raw+json"})
     except httpx.HTTPError:
         raise SkillsError("服务器无法连接 GitHub，无法检查 Skills 更新。") from None
     except ValueError:
