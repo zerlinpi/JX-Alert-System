@@ -28,7 +28,7 @@ def no_skill_download(monkeypatch):
 def test_daily_task_fixes_dates_scope_and_contract_around_the_owner_text():
     text = tasks.task_message("daily", {"prompt": ""}, now=SEND, monitored={"101", "102", "201"})
     assert "统计日：2026-11-22（美西已结束的完整日）；对比日：2026-11-21" in text
-    assert "profileIds = [101, 102, 201]" in text and "不要包含其他店铺" in text
+    assert 'profileIds = ["101", "102", "201"]' in text and "不要包含其他店铺" in text
     assert tasks.DEFAULT_PROMPTS["daily"] in text and "TACOS" in text
     assert "把「运营」放在最后一列" in text and "JX_STORES" in text and "须知" in text
     assert "花费日环比 | 运营」" in tasks.DEFAULT_PROMPTS["daily"] and "主要问题 | 运营」" in tasks.DEFAULT_PROMPTS["review"]
@@ -126,7 +126,7 @@ def test_review_pins_same_hour_comparison_across_months_and_custom_prompts():
 
 
 def _review_query(first, last, *, granularity="hourly"):
-    return {"profileIds": [101], "factEntity": "campaign", "timeGranularity": granularity,
+    return {"profileIds": ["101"], "factEntity": "campaign", "timeGranularity": granularity,
             "dateStart": first, "dateEnd": last, "select": ["date", "hour"], "filters": {"hour": {"<": 14}}}
 
 
@@ -171,6 +171,7 @@ def test_review_run_uses_actual_same_hour_evidence(monkeypatch, settings, granul
     assert report["previous_window"] == ["2026-11-16", "2026-11-22"]
     assert report["cutoff_hour"] == 14 and report["as_of"] == "2026-11-23T16:30:00-08:00"
     assert "00:00 至 14:00 前" in client.requests[0]["messages"][-1]["content"]
+    assert all(args["profileIds"] == ["101"] for name, args in sparkx.calls if name == "get_ads_perf")
     assert sparkx.calls[1][1]["filters"] == {"hour": {"<": 16}}
     assert sparkx.calls[2][1]["filters"] == {"hour": {"<": 14}}
     assert report["summary"]["sparkx_calls"] == 4  # Two system probes and two model queries.
@@ -313,7 +314,7 @@ def test_daily_run_lets_deepseek_query_sparkx_with_the_servers_own_tools(monkeyp
     stores.save(settings, {"105": {"monitored": False, "operators": []},
                            "101": {"monitored": True, "operators": [{"open_id": "ou_op1", "name": "皮泽霖"}]}},
                 stores.load(settings)["revision"])
-    query = {"profileIds": [101, 102], "factEntity": "campaign", "dateStart": "2026-11-22", "dateEnd": "2026-11-22",
+    query = {"profileIds": ["101", "102"], "factEntity": "campaign", "dateStart": "2026-11-22", "dateEnd": "2026-11-22",
              "metrics": ["Spend"], "userContext": "JX 日报"}
     client = ScriptedDeepSeek([reply(calls=[("get_ads_perf", query)], reasoning="先查花费"),
                                reply("**全公司核心指标**\n| 指标 | 当日 |\n|---|---|\n| 广告花费 | $53.70 |\nJX_STORES: 101")])
@@ -327,9 +328,10 @@ def test_daily_run_lets_deepseek_query_sparkx_with_the_servers_own_tools(monkeyp
     assert first["tools"] == ["get_user_authorized_context", "get_ads_perf", "get_entity_metadata", "get_operation_log"]
     spec = next(item for item in first["specs"] if item["function"]["name"] == "get_ads_perf")["function"]
     assert spec["description"] == "Query Amazon advertising performance." and "$schema" not in spec["parameters"]
+    assert spec["parameters"]["properties"]["profileIds"]["items"]["type"] == "string"
     system, task = first["messages"][0]["content"], first["messages"][1]["content"]
     assert "皮泽霖" in system and "| 105 |" not in system  # only stores in the notifications are listed
-    assert "profileIds = [101, 102, 103, 104, 106, 201]" in task
+    assert 'profileIds = ["101", "102", "103", "104", "106", "201"]' in task
     second = client.requests[1]["messages"]
     assert second[2]["reasoning_content"] == "先查花费"  # thinking mode: reasoning is passed back
     tool_reply = second[3]

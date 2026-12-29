@@ -98,7 +98,7 @@ async def _probe(session, profiles, start, end, cutoff):
 async def confirm_cutoff(session, dates, monitored):
     """Find the common continuous window using the monitored profiles' aggregate hourly rows."""
     day, cutoff = dates["report_date"], dates["cutoff_hour"]
-    profiles = sorted({int(pid) for value in monitored if (pid := client.pid(value)) is not None})
+    profiles = sorted({pid for value in monitored if (pid := client.pid(value)) is not None}, key=int)
     if not profiles or cutoff == 0:
         raise NoHourlyData("没有可核验的已结束小时时段。")
     current = await _probe(session, profiles, day, day, cutoff)

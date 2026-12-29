@@ -91,8 +91,8 @@ def prompt_text(lane, config):
 
 
 def _scope(monitored):
-    ids = ", ".join(sorted(monitored, key=int))
-    return (f"店铺范围：店铺目录中「纳入通知=是」的 {len(monitored)} 家店铺，profileIds = [{ids}]。"
+    ids = json.dumps(sorted(monitored, key=int))
+    return (f"店铺范围：店铺目录中「纳入通知=是」的 {len(monitored)} 家店铺，profileIds = {ids}。"
             "对这些店铺做多店查询（金额由 SparkX 统一折算为 USD），不要包含其他店铺。")
 
 

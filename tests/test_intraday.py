@@ -41,6 +41,7 @@ def test_cutoff_requires_returned_current_date_and_completed_hour(monkeypatch, r
     async def call(session, name, arguments):
         assert session is marker and name == "get_ads_perf"
         assert arguments["timeGranularity"] == "hourly" and arguments["factEntity"] == "campaign"
+        assert arguments["profileIds"] == ["9", "102"] and arguments["pageSize"] >= 168
         if arguments["dateStart"] == "2026-11-26":
             assert cutoff is not None and arguments["dateEnd"] == "2026-12-02"
             assert arguments["filters"] == {"hour": {"<": cutoff}}
@@ -48,15 +49,15 @@ def test_cutoff_requires_returned_current_date_and_completed_hour(monkeypatch, r
                 date(2026, 11, 26), 7, cutoff)]}, "meta": {"hasNextPage": False}}
         assert arguments["dateStart"] == arguments["dateEnd"] == "2026-12-03"
         assert arguments["filters"] == {"hour": {"<": 16}} and arguments["select"] == ["date", "hour"]
-        assert arguments["profileIds"] == [101, 102] and arguments["pageSize"] >= 168
         return {"data": {"rows": rows}, "meta": {"hasNextPage": has_more}}
 
     monkeypatch.setattr(intraday.client, "call", call)
+    monitored = {"102", "9", 9, "09", True, None}
     if cutoff is None:
         with pytest.raises(intraday.NoHourlyData):
-            asyncio.run(intraday.confirm_cutoff(marker, dates, {"102", "101"}))
+            asyncio.run(intraday.confirm_cutoff(marker, dates, monitored))
     else:
-        assert asyncio.run(intraday.confirm_cutoff(marker, dates, {"102", "101"})) == cutoff
+        assert asyncio.run(intraday.confirm_cutoff(marker, dates, monitored)) == cutoff
 
 
 def _days_and_hours(start, days, cutoff):

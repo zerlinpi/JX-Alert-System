@@ -15,7 +15,7 @@ PROFILES = {
     "201": {"profileId": 201, "profileName": "川页-CA", "countryCode": "CA", "storeType": "seller"},
 }
 SCHEMA = {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object",
-          "properties": {"profileIds": {"type": "array", "items": {"type": "integer"}},
+          "properties": {"profileIds": {"type": "array", "items": {"type": "string"}},
                          "userContext": {"type": "string"}}, "additionalProperties": False}
 
 
