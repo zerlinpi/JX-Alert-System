@@ -82,13 +82,36 @@
     return found ? { text: found[0], tone: found[1] } : { text: status || "尚未运行", tone: "" };
   }
 
+  function laneResult(last) {
+    if (!last) return "—";
+    const analysis = last.status === "SUCCEEDED" && Number.isInteger(last.findings);
+    const parts = [analysis ? "分析完成" : runLabel(last.status).text];
+    if (last.report_date) parts.push(`美西报表日 ${last.report_date}`
+      + (last.cutoff_hour ? ` ${String(last.cutoff_hour).padStart(2, "0")}:00 前` : ""));
+    if (last.hours_checked_at) parts.push(`小时数据核验（北京）${formatTime(last.hours_checked_at)}`);
+    if (analysis && last.findings > 0) parts.push(`筛出 ${last.findings} 项`);
+    if (Number.isInteger(last.elapsed_seconds) && last.elapsed_seconds >= 0) {
+      parts.push(`用时 ${durationText(last.elapsed_seconds)}`);
+    }
+    if (last.sparkx_calls) parts.push(`查询 SparkX ${last.sparkx_calls} 次`);
+    if (last.tokens) parts.push(`Token ${formatTokens(last.tokens)}` + (last.model ? `（${last.model}）` : ""));
+    if (last.message) parts.push(last.message);
+    return parts.join("；");
+  }
+
   function runDelivery(last) {
     if (!last) return { text: "—", tone: "" };
     const delivery = last.delivery || {};
     const missingFiles = delivery.missing_attachments || 0;
     const total = (delivery.total || 0) + missingFiles;
+    const partial = last.reason === "PARTIAL_ROUTING" ? "部分提醒无可用收件人" : "";
     if (!total) {
-      if (last.queued) return { text: `入队 ${last.queued} 条，回执待核实`, tone: "warn" };
+      if (last.queued) {
+        return { text: [`入队 ${last.queued} 条，回执待核实`, partial].filter(Boolean).join(" · "), tone: "warn" };
+      }
+      if (partial) return { text: partial, tone: "warn" };
+      if (last.reason === "UNROUTED") return { text: "无可用收件人，未发送", tone: "bad" };
+      if (last.reason === "FILTERED") return { text: "数据未通过核验，未发送", tone: "warn" };
       return { text: last.reason === "NO_FINDINGS" ? "本次无需发送" : "未入队", tone: "" };
     }
     const base = `送达 ${delivery.delivered || 0}/${total} 条`;
@@ -97,8 +120,9 @@
       if (delivery[key]) text.push(`${label} ${delivery[key]} 条`);
     }
     if (missingFiles) text.push(`Excel 未生成 ${missingFiles} 份`);
+    if (partial) text.push(partial);
     const tone = delivery.rejected || delivery.failed || delivery.expired || delivery.missing || missingFiles ? "bad"
-      : delivery.skipped || delivery.uncertain ? "warn" : delivery.delivered === total ? "ok" : "info";
+      : delivery.skipped || delivery.uncertain || partial ? "warn" : delivery.delivered === total ? "ok" : "info";
     return { text: text.join(" · "), tone };
   }
 
@@ -232,7 +256,7 @@
     const csrf = doc.querySelector('meta[name="jx-console-csrf"]').content;
     const state = { view: "overview", overview: null, stores: null, filter: "all", site: "", selected: new Set(), members: null,
                     dialog: null, reports: null, saved: null, recipients: null, groups: null, sparkx: null,
-                    deepseek: null, skills: null };
+                    deepseek: null, skills: null, editingLane: "daily" };
     // Latest preview job per lane (kept while the drawer is closed) and the lane shown in the drawer.
     const previews = {};
     const drawer = { lane: null, rendered: null, attention: false };
@@ -389,19 +413,6 @@
         item.append(el("span", step.done ? "✓" : String(index + 1), "step-mark"), text, action);
         return item;
       }));
-    }
-
-    function laneResult(last) {
-      if (!last) return "—";
-      const parts = [runLabel(last.status).text];
-      if (last.report_date) parts.push(`美西报表日 ${last.report_date}`
-        + (last.cutoff_hour ? ` ${String(last.cutoff_hour).padStart(2, "0")}:00 前` : ""));
-      if (last.hours_checked_at) parts.push(`小时数据核验（北京）${formatTime(last.hours_checked_at)}`);
-      if (last.findings !== undefined && last.findings !== null) parts.push(`提醒 ${last.findings} 个`);
-      if (last.sparkx_calls) parts.push(`查询 SparkX ${last.sparkx_calls} 次`);
-      if (last.tokens) parts.push(`Token ${formatTokens(last.tokens)}` + (last.model ? `（${last.model}）` : ""));
-      if (last.message) parts.push(last.message);
-      return parts.join("；");
     }
 
     async function loadOverview() {
@@ -613,6 +624,71 @@
       doc.querySelector(`[data-prompt-state="${lane}"]`).textContent = custom ? "已自定义" : (defaultPrompt(lane) ? "使用默认说明" : "未填写");
     }
 
+    function selectSettings(rules) {
+      $("lanes-form").hidden = !rules;
+      $("recipient-settings").hidden = rules;
+      for (const tab of doc.querySelectorAll("[data-settings]")) {
+        tab.setAttribute("aria-pressed", String((tab.dataset.settings === "rules") === rules));
+      }
+    }
+
+    function renderRuleList(values, dirty) {
+      const titles = { daily: "广告日报", review: "广告异常复盘", hourly: "实时监控" };
+      const people = state.recipients;
+      const count = Object.values(values).filter(rule => rule.enabled).length;
+      $("rule-count").textContent = (dirty ? "未保存 · " : "") + count + " / 3 项启用";
+      const saved = JSON.parse(state.saved);
+      for (const [lane, config] of Object.entries(values)) {
+        const section = $("edit-" + lane);
+        const open = state.editingLane === lane;
+        section.hidden = !open;
+        section.classList.toggle("off", !config.enabled);
+        section.querySelector(".switch-text").textContent = config.enabled ? "已启用" : "已停用";
+        section.querySelector('[name="enabled"]').setAttribute("aria-label", "启用" + titles[lane]);
+        const mention = section.querySelector('[name="mention_operators"]');
+        mention.disabled = !config.to_group;
+        mention.closest("label").hidden = !config.to_group;
+        const targets = [];
+        if (config.to_group) targets.push(people && !(people.group || people.group_detail?.chat_id)
+          ? "通知群未设置" : lane === "review" ? "群内简报" : "通知群");
+        if (config.to_lead) {
+          const kind = lane === "daily" ? "company" : "ad";
+          const title = kind === "company" ? "总负责人" : "广告负责人";
+          targets.push(title + (people && !leadNames(people[kind]) ? "未设置" : ""));
+        }
+        if (config.to_operators) targets.push("对应运营");
+        const incomplete = !targets.length || targets.some(target => target.endsWith("未设置"));
+        const hour = value => String(value).padStart(2, "0") + ":00";
+        const when = lane === "hourly" ? (config.start_hour && config.end_hour ?
+          hour(config.start_hour) + "–" + hour(config.end_hour) + " 每小时" : "时段待填写")
+          : (config.weekly ? "每周一" : "每天") + " 08:30";
+        let tr = $("rule-" + lane);
+        if (!tr) {
+          const edit = el("button", "", "button ghost small");
+          edit.type = "button";
+          edit.setAttribute("aria-controls", section.id);
+          edit.addEventListener("click", () => {
+            state.editingLane = section.hidden ? lane : null;
+            renderDirty();
+          });
+          tr = row([el("strong", titles[lane]), "", "", el("span"), edit]);
+          tr.id = "rule-" + lane;
+          $("rule-rows").append(tr);
+        }
+        tr.classList.toggle("selected", open);
+        const [title, timing, target, enabled, action] = tr.cells;
+        title.querySelector("strong").textContent = titles[lane];
+        if (JSON.stringify(saved[lane]) !== JSON.stringify(config)) title.querySelector("strong").append(el("small", "未保存"));
+        timing.textContent = when;
+        target.textContent = targets.join("、") || "未选接收对象";
+        target.classList.toggle("unassigned", config.enabled && incomplete);
+        setBadge(enabled.firstChild, config.enabled ? { text: "启用", tone: "ok" } : { text: "停用", tone: "" });
+        action.firstChild.setAttribute("aria-expanded", String(open));
+        action.firstChild.setAttribute("aria-label", (open ? "收起" : "编辑") + titles[lane]);
+        action.firstChild.textContent = open ? "收起" : "编辑";
+      }
+    }
+
     function renderLanes() {
       const lanes = state.reports.lanes;
       for (const section of doc.querySelectorAll("#lanes-form [data-lane]")) {
@@ -622,9 +698,9 @@
           else if (input.name === "prompt") input.value = lanes[lane].prompt || defaultPrompt(lane);
           else input.value = lanes[lane][input.name];
         }
-        section.classList.toggle("off", !lanes[lane].enabled);
         renderPromptState(lane);
       }
+      if (!$("rule-daily")) $("rule-rows").replaceChildren();
       state.saved = JSON.stringify(formValues());
       $("lanes-updated").textContent = state.reports.updated_at ? "上次保存：" + formatTime(state.reports.updated_at) : "当前为默认设置";
       renderDirty();
@@ -643,14 +719,21 @@
     }
 
     function renderDirty() {
-      $("lanes-savebar").hidden = !state.reports || JSON.stringify(formValues()) === state.saved;
+      if (!state.reports) return;
+      const values = formValues();
+      const dirty = JSON.stringify(values) !== state.saved;
+      $("lanes-savebar").hidden = !dirty;
+      doc.querySelector('[data-settings="rules"]').textContent = dirty ? "通知规则 · 未保存" : "通知规则";
+      renderRuleList(values, dirty);
     }
 
     async function loadNotifications() {
       const [recipients, reports] = await Promise.all([
         guarded(() => api("/console/api/recipients")), guarded(() => api("/console/api/reports"))]);
       if (recipients) { state.recipients = recipients; renderRecipients(); }
-      if (reports) { state.reports = reports; renderLanes(); }
+      // Reloading recipients or returning to this page must not overwrite an unsaved draft.
+      if (reports && $("lanes-savebar").hidden) { state.reports = reports; renderLanes(); }
+      else if (state.reports) renderDirty();
       // Previews started earlier (also before a page reload) are still on the server for 30 minutes.
       for (const lane of Object.keys(LANES)) {
         if (previews[lane]) { renderPreviewState(lane); continue; }
@@ -1186,16 +1269,15 @@
       const data = await guarded(() => api("/console/api/groups", { method: "POST", body }), event.currentTarget);
       if (data) { $("group-change").hidden = true; toast("通知群已保存：" + data.name); state.members = null; loadNotifications(); }
     });
+    for (const tab of doc.querySelectorAll("[data-settings]")) {
+      tab.addEventListener("click", () => selectSettings(tab.dataset.settings === "rules"));
+    }
     $("lanes-form").addEventListener("input", (event) => {
       const section = event.target.closest("[data-lane]");
       if (section && event.target.name === "prompt") renderPromptState(section.dataset.lane);
       renderDirty();
     });
-    $("lanes-form").addEventListener("change", (event) => {
-      const section = event.target.closest("[data-lane]");
-      if (section && event.target.name === "enabled") section.classList.toggle("off", !event.target.checked);
-      renderDirty();
-    });
+    $("lanes-form").addEventListener("change", renderDirty);
     for (const button of doc.querySelectorAll("[data-reset-prompt]")) {
       button.addEventListener("click", () => {
         const lane = button.dataset.resetPrompt;
@@ -1305,7 +1387,7 @@
     show(Object.hasOwn(loaders, previous) ? previous : "overview");
   }
 
-  return { start, statusLabel, runLabel, runDelivery, formatTime, parseBold, cardText, filterStores, storeCounts, siteOptions, promptValue,
+  return { start, statusLabel, runLabel, laneResult, runDelivery, formatTime, parseBold, cardText, filterStores, storeCounts, siteOptions, promptValue,
            lanePayload, setupSteps, formatTokens, previewStateText, mentionText, leadList, leadNames, skillState, fileSize,
            writeLabel, LANES };
 });

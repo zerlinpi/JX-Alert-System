@@ -571,6 +571,74 @@ def test_hourly_uses_current_operator_and_switch_after_analysis(settings, sessio
         assert "Campaign 9001" not in plain_text(rows(db)[0].payload["card"])
 
 
+def test_hourly_retry_waits_fifteen_minutes_after_completion(settings, session_factory, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(lanes, "monotonic", lambda: clock[0])
+
+    def timeout(*args, **kwargs):
+        clock[0] += 450
+        raise SparkXError("SPARKX_TIMEOUT")
+
+    def success(*args, **kwargs):
+        clock[0] += 42
+        return lane_result("hourly")
+
+    with session_factory() as db:
+        assert lanes.run_hourly(db, settings, now=HOUR, runner=timeout)["status"] == "FAILED"
+        db.commit()
+        due = HOUR + timedelta(seconds=450, minutes=15)
+        early = lanes.run_hourly(db, settings, now=due - timedelta(seconds=1), runner=success)
+        assert early["status"] == "RETRY_LATER" and not rows(db) and not files(db)
+        assert lanes.run_hourly(db, settings, now=due, runner=success)["status"] == "QUEUED"
+        jobs = db.scalars(select(SyncJob).where(SyncJob.job_type == "jx_hourly").order_by(SyncJob.id)).all()
+        assert [job.status for job in jobs] == ["FAILED", "SUCCEEDED"]
+        assert [job.metadata_json["elapsed_seconds"] for job in jobs] == [450, 42]
+        assert [job.finished_at - job.started_at for job in jobs] == [timedelta(seconds=450), timedelta(seconds=42)]
+
+
+@pytest.mark.parametrize("findings,dropped,reason", [
+    ([], 0, "NO_FINDINGS"), ([], 2, "FILTERED"), (HOURLY_FINDINGS, 1, "UNROUTED"),
+])
+def test_hourly_empty_outbox_records_why_without_marking_alerts(settings, session_factory, findings, dropped, reason):
+    enable(settings, hourly={"to_group": False, "to_lead": False, "to_operators": True})
+    response = {**lane_result("hourly", findings=findings), "dropped": dropped}
+    with session_factory() as db:
+        result = lanes.run_hourly(db, settings, now=HOUR, runner=runner_for({"hourly": response}))
+        db.commit()
+        assert result == {"status": reason, "outbox_ids": []}
+        job = db.scalar(select(SyncJob).where(SyncJob.job_type == "jx_hourly"))
+        info = job.metadata_json
+        assert job.status == "SUCCEEDED" and info["reason"] == reason
+        assert info["findings"] == len(findings) and info["dropped"] == dropped
+        assert info["outbox_ids"] == info["alerted"] == []
+        assert not rows(db) and not files(db) and not lanes.alerted_today(db, response["day"])
+
+
+def test_hourly_partial_routing_allows_unqueued_findings_after_mapping_repair(settings, session_factory):
+    enable(settings, hourly={"to_group": False, "to_lead": False, "to_operators": True})
+    map_operators(settings, {"102": ("ou_op2", "高爽")})
+    with session_factory() as db:
+        first = lanes.run_hourly(db, settings, now=HOUR, runner=runner_for())
+        db.commit()
+        info = db.scalar(select(SyncJob).where(SyncJob.job_type == "jx_hourly")).metadata_json
+        assert first["status"] == "QUEUED" and info["reason"] == "PARTIAL_ROUTING"
+        assert info["outbox_ids"] == first["outbox_ids"] == [rows(db)[0].id, rows(db, excel=True)[0].id]
+        assert info["findings"] == 3 and info["alerted"] == ["102:9001:high_spend_no_conversion"]
+        assert routes(db) == [("jx_hourly_operator", "ou_op2", [])]
+        assert all(row.payload["jx_profiles"] == ["102"] for row in rows(db) + rows(db, excel=True))
+        map_operators(settings, {"101": ("ou_op1", "新运营")})
+        second = lanes.run_hourly(db, settings, now=HOUR + timedelta(hours=1), runner=runner_for())
+        db.commit()
+        assert second["status"] == "QUEUED" and len(second["outbox_ids"]) == 2
+        assert routes(db) == [("jx_hourly_operator", "ou_op2", []), ("jx_hourly_operator", "ou_op1", [])]
+        assert rows(db)[1].payload["jx_profiles"] == rows(db, excel=True)[1].payload["jx_profiles"] == ["101"]
+        assert lanes.alerted_today(db, "2026-11-23") == {
+            "102:9001:high_spend_no_conversion",
+            "101:9002:low_spend_no_conversion",
+            "101:9003:low_spend_high_conversion",
+        }
+
+
 def test_hourly_monitor_alerts_each_campaign_category_once_per_day(settings, session_factory):
     map_operators(settings, {"102": ("ou_op2", "高爽")})
     start = HOUR - timedelta(hours=2)  # 12:05 Beijing; every run below is on 2026-11-23 in Los Angeles

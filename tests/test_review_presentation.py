@@ -1,8 +1,10 @@
+import json
+
 from jx_alert.notifications.cards import card_fits, plain_text
-from jx_alert.reports import cards, review, review_paging, workbook
+from jx_alert.reports import cards, intraday, review, review_paging, workbook
 from jx_alert.sparkx import stores
 
-from lane_fakes import ROSTER
+from lane_fakes import ROSTER, SEND
 
 AREA = {"open_id": "ou_stephen", "name": "Stephen"}
 WUU = {"open_id": "ou_wu", "name": "吴学钦"}
@@ -274,7 +276,7 @@ def test_same_name_profiles_use_observed_campaigns_and_keep_unverified_rows_with
     resolved, unmapped, unresolved = map(plain_text, value.cards)
     assert "美国活动" in resolved and "以名字确认" in resolved and "美国站点有明确归属的说明" in resolved
     assert "只有明确负责人待设" in unmapped
-    assert "ID 与店铺冲突" in unresolved and "同名活动" in unresolved and "没有来源" in unresolved
+    assert "ID 与店铺冲突" in unresolved and "同名活动" in unresolved and "没有来源" not in unresolved
     assert "凭模型指定店铺" in unresolved and "同店的活动名称与 ID 不一致" in unresolved
     assert "Profile ID" not in value.workbook_text
     pages, excel, ids = value.operator_copies["ou_stephen"]
@@ -282,6 +284,44 @@ def test_same_name_profiles_use_observed_campaigns_and_keep_unverified_rows_with
     assert ids == ["101"] and "美国活动" in personal and "以名字确认" in personal
     assert all(word not in personal for word in ("ID 与店铺冲突", "ID 与名称冲突", "同名活动",
                                                  "没有来源", "9888", "9003", "站点未核对", "新店", "Profile ID"))
+
+
+def test_review_excludes_prior_only_campaigns_for_both_lead_and_operators():
+    dates = intraday.review_dates(SEND)
+    args = {"factEntity": "campaign", "timeGranularity": "hourly", "profileIds": [102, 103],
+            "filters": {"hour": {"<": dates["cutoff_hour"]}}}
+    summary = {
+        "tools_used": ["get_ads_perf"] * 2,
+        "requests": [{**args, "dateStart": "2026-11-23", "dateEnd": "2026-11-23"},
+                     {**args, "dateStart": "2026-11-16", "dateEnd": "2026-11-22"}],
+        "evidence": [json.dumps({"data": {"rows": rows}}) for rows in (
+            [{"profileId": 102, "campaignId": 111, "campaignName": "当日活动", "Spend": 30},
+             {"profileId": 103, "campaignId": 222, "campaignName": "未分配活动", "Spend": 20}],
+            [{"profileId": 102, "campaignId": 333, "campaignName": "仅历史活动", "Spend": 40},
+             {"profileId": 102, "campaignId": 444, "campaignName": "历史名称", "Spend": 50}])],
+    }
+    evidence = intraday.campaign_profiles(summary, dates, {"102", "103"})
+    value = render("""| 店铺 | Campaign | Campaign ID | 异常 | 当日花费 |
+| --- | --- | --- | --- | --- |
+| Campx | 当日活动 | — | 点击率下降 | $30 |
+| Campx | 仅历史活动 | 333 | 无转化 | $999 |
+| Campx | 历史名称 | — | 无转化 | $888 |
+| FITFIZZ | 未分配活动 | 222 | 点击率下降 | $20 |
+
+**复盘说明**
+- Campx：仅历史活动花费 $999。
+- Campx：当日活动建议复核点击质量。
+
+**建议动作**
+- Campx：请复核活动 333。
+""", {"102": [WUU]}, profiles=["102", "103"], campaign_profiles=evidence)
+    lead = "\n".join(map(plain_text, value.cards)) + value.workbook_text
+    pages, excel, profiles = value.operator_copies["ou_wu"]
+    own = "\n".join(map(plain_text, pages)) + excel
+    assert profiles == ["102"] and "当日活动" in own and "未分配活动" not in own
+    assert "当日活动" in lead and "未分配活动" in lead and "未映射运营" in lead
+    assert "建议复核点击质量" in lead
+    assert not any(token in lead + own for token in ("仅历史活动", "历史名称", "$999", "$888", "复核活动 333"))
 
 
 def test_overview_counts_the_same_activity_once_and_compares_only_paired_observations():

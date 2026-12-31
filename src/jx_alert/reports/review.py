@@ -162,6 +162,7 @@ def _findings(text, roster, names, profiles, campaign_profiles=None):
     aliases, allowed = _alias_index(roster, names, profiles)
     blocks = workbook.blocks(text)
     campaign_rows, store_rows, notes = [], [], []
+    unobserved = set()
     for index, part in enumerate(blocks):
         if part[0] == "text":
             line = part[1]
@@ -189,6 +190,14 @@ def _findings(text, roster, names, profiles, campaign_profiles=None):
             if is_campaign and campaign_profiles is not None:
                 campaign_name = _value(columns, row, _CAMPAIGN_NAME)
                 evidence = _campaign_scope(campaign_name, campaign_id, campaign_profiles)
+                # A current ID with a conflicting name is for the lead to resolve. Without
+                # even a current identity, the row is not a finding for any recipient.
+                if not evidence and not campaign_profiles.get(("id", campaign_id)):
+                    if campaign_id not in _BLANK:
+                        unobserved.add(campaign_id)
+                    if campaign_name not in _BLANK and ("name", stores._look(campaign_name)) not in campaign_profiles:
+                        unobserved.add(campaign_name)
+                    continue
             pid = _match(name, profile, aliases, allowed, evidence=evidence,
                          require_unique=evidence is not None and campaign_id in _BLANK)
             name = names.get(pid, roster[pid]["name"]) if pid else name
@@ -213,6 +222,12 @@ def _findings(text, roster, names, profiles, campaign_profiles=None):
                if not _OPPORTUNITY.search(finding.compact[2])}
     findings = campaign_rows + [finding for finding, overview in store_rows
                                 if not overview or (finding.pid or stores._look(finding.compact[0])) not in covered]
+    if unobserved:
+        # A store can have valid current rows as well. Don't reintroduce a rejected
+        # campaign in its separate narrative or action list.
+        terms = "|".join(map(re.escape, unobserved))
+        rejected = re.compile(rf"(?<![a-z0-9.$])(?:{terms})(?![a-z0-9])", re.I)
+        notes = [part for part in notes if part[0] != "text" or not rejected.search(part[1])]
     return findings, notes, aliases, allowed
 
 

@@ -99,6 +99,18 @@ def _iso(value):
     return value.isoformat() + "Z" if value is not None else None
 
 
+def _run_reason(lane, status, meta):
+    # Older hourly runs did not record why they had no outbox rows. Never infer
+    # an empty result from missing fields or a list of invalid message IDs.
+    reason = meta.get("reason")
+    if (lane == "hourly" and status == "SUCCEEDED" and reason is None and meta.get("error") is None
+            and "elapsed_seconds" not in meta and meta.get("outbox_ids") == []
+            and all(type(meta.get(key)) is int and meta[key] == 0 for key in ("findings", "dropped"))
+            and type(meta.get("sparkx_calls")) is int and meta["sparkx_calls"] > 0):
+        return "NO_FINDINGS"
+    return reason
+
+
 class ConsoleError(Exception):
     def __init__(self, detail, status):
         super().__init__(detail)
@@ -383,13 +395,15 @@ class OwnerConsole:
                 missing_attachments = meta.get("missing_attachments")
                 if type(missing_attachments) is int and missing_attachments > 0:
                     delivery["missing_attachments"] = missing_attachments
+                elapsed = meta.get("elapsed_seconds")
                 result[lane] = {"status": job.status, "at": _iso(job.started_at), "error": meta.get("error"),
                                 "queued": len(ids), "delivery": delivery,
+                                "elapsed_seconds": elapsed if type(elapsed) is int and elapsed >= 0 else None,
                                 "report_date": meta.get("report_date"), "cutoff_hour": meta.get("cutoff_hour"),
                                 "hours_checked_at": meta.get("hours_checked_at"),
                                 "findings": meta.get("findings"),
                                 "sparkx_calls": meta.get("sparkx_calls"), "message": message,
-                                "reason": meta.get("reason"), "tokens": usage.get("total_tokens"),
+                                "reason": _run_reason(lane, job.status, meta), "tokens": usage.get("total_tokens"),
                                 "model": meta.get("model")}
         return result
 
@@ -566,7 +580,7 @@ class OwnerConsole:
                 raise ConsoleError(exc.message, 409 if exc.status_code == 409 else 502) from None
             except DeepSeekError as exc:
                 raise ConsoleError(f"DeepSeek：{exc}", 502) from None
-            except lane_tasks.ReviewOutputError as exc:
+            except lane_tasks.ReportOutputError as exc:
                 raise ConsoleError(str(exc), 409) from None
             except ValueError:
                 raise ConsoleError("DeepSeek 的输出不符合约定格式，请重试或调整任务说明。", 502) from None

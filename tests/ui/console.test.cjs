@@ -30,6 +30,23 @@ test("generation cannot imply successful Feishu delivery", () => {
     { text: "送达 2/3 条 · Excel 未生成 1 份", tone: "bad" });
 });
 
+test("hourly analysis counts and duration are separate from delivery", () => {
+  assert.equal(consoleUi.laneResult({ status: "SUCCEEDED", findings: 2, message: "请检查运营映射。",
+    elapsed_seconds: 67, sparkx_calls: 4 }), "分析完成；筛出 2 项；用时 1 分 7 秒；查询 SparkX 4 次；请检查运营映射。");
+  assert.equal(consoleUi.laneResult({ status: "SUCCEEDED", findings: 0, elapsed_seconds: 0 }), "分析完成；用时 0 秒");
+  assert.equal(consoleUi.laneResult({ status: "SUCCEEDED", findings: 0, elapsed_seconds: null }), "分析完成");
+  assert.equal(consoleUi.laneResult({ status: "FAILED", elapsed_seconds: 15 }), "生成失败；用时 15 秒");
+});
+
+test("an hourly routing gap remains visible even if every queued message arrived", () => {
+  assert.deepEqual(consoleUi.runDelivery({ reason: "FILTERED" }), { text: "数据未通过核验，未发送", tone: "warn" });
+  assert.deepEqual(consoleUi.runDelivery({ reason: "UNROUTED" }), { text: "无可用收件人，未发送", tone: "bad" });
+  assert.deepEqual(consoleUi.runDelivery({ reason: "PARTIAL_ROUTING", delivery: { total: 2, delivered: 2 } }),
+    { text: "送达 2/2 条 · 部分提醒无可用收件人", tone: "warn" });
+  assert.equal(consoleUi.runDelivery({ reason: "PARTIAL_ROUTING", delivery: { total: 2, rejected: 1 } }).tone, "bad");
+  assert.equal(consoleUi.runDelivery({ status: "SUCCEEDED", queued: 0 }).text, "未入队");
+});
+
 test("bold markers become separate segments without interpreting any markup", () => {
   assert.deepEqual(consoleUi.parseBold("**一、最严重**：<at id=ou_x>"), [
     { text: "一、最严重", bold: true }, { text: "：<at id=ou_x>", bold: false }]);

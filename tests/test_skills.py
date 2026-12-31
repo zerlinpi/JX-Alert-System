@@ -6,7 +6,8 @@ import tarfile
 import httpx
 import pytest
 
-from jx_alert.sparkx import skills
+from jx_alert.sparkx import client as sparkx_client, skills
+from sparkx_fake import tool
 
 SHA = "b72b914b891ad9ed357dd0a36ab0da53152aae85"
 MANIFEST = {"release": "v1.3.7", "updated_at": "2026-11-18", "skills": [
@@ -24,6 +25,12 @@ MANIFEST = {"release": "v1.3.7", "updated_at": "2026-11-18", "skills": [
      "description": "SQP / ABA search terms and peer benchmarks."},
     {"name": "sparkx-skill-platform", "version": "0.1.0", "required": False, "mcp_tools": ["list_skills"],
      "path": "sparkx-skill-platform", "description": "Needs a SparkX platform tool JX never offers."}]}
+ADS = "sparkx-query-ads-performance"
+MARKET = "sparkx-query-market-data"
+NEW_READS = {ADS: "get_ads_report", MARKET: "get_aba_search_term_rank"}
+V150 = {"release": "v1.5.0", "skills": [
+    {**entry, "mcp_tools": [*entry["mcp_tools"], NEW_READS[entry["name"]]]} if entry["name"] in NEW_READS else entry
+    for entry in MANIFEST["skills"]]}
 
 
 def archive(extra=None, manifest=MANIFEST, commit=SHA):
@@ -285,6 +292,34 @@ def test_a_run_offers_only_skills_whose_tools_this_token_gets(settings, monkeypa
     assert "sparkx-query-market-data" not in client.requests[0]["messages"][0]["content"]
 
 
+@pytest.mark.parametrize("write", [False, True])
+def test_v150_only_adds_reads_with_explicit_read_only_hint(write):
+    for name in NEW_READS.values():
+        assert sparkx_client.offered(tool(name, True), write=write)
+        assert name not in sparkx_client.WRITE_TOOLS | sparkx_client.WRITE_READS
+        for hint in (None, False, 1):
+            assert not sparkx_client.offered(tool(name, hint), write=write)
+    assert not sparkx_client.offered(tool("get_dsp_perf", True), write=write)
+
+
+def test_v150_core_performance_stays_available_without_report_lists(settings):
+    index = skills.install(settings, transport=transport(archive(manifest=V150)))
+    perf_only = ["get_ads_perf"]
+    session = skills.usable(skills.for_agent(settings), perf_only)
+    assert [(entry["name"], entry["mcp_tools"]) for entry in session["skills"]] == [(ADS, perf_only)]
+    assert "Query Ads Performance Skill" in skills.read(settings, session, ADS)
+    prompt = skills.prompt_index(session)
+    assert "仅调用本次会话实际提供的工具" in prompt and "get_ads_perf" in prompt and "get_ads_report" not in prompt
+    state = {entry["name"]: entry for entry in skills.status(settings, offered=perf_only)["catalog"]}
+    assert state[ADS]["state"] == "on" and not state[ADS]["tools"]
+    assert state[MARKET]["state"] == "missing_tools" and "get_aba_search_term_rank" in state[MARKET]["tools"]
+    assert not skills.usable(index, ["get_ads_report"])["skills"]
+    full = skills.usable(skills.for_agent(settings), sparkx_client.READ_TOOLS)
+    assert {entry["name"] for entry in full["skills"]} == {ADS, MARKET, "sparkx-weekly-ads-report"}
+    assert all(name in skills.prompt_index(full) for name in NEW_READS.values())
+    assert skills.installed(settings) == index
+
+
 def test_first_agent_install_shares_checks_with_scheduler_and_retries_on_failure(settings):
     mock = upstream(SHA, b"", status=502)
     assert skills.ensure(settings, transport=mock) is None and skills.ensure(settings, transport=mock) is None
@@ -359,6 +394,28 @@ def test_sync_reparses_legacy_index_at_same_sha_once(settings):
     assert result["state"] == "updated" and result["last_update"]["updated"] == []
     assert skills.status(settings)["catalog"][0]["reference_count"] == 1 and len(mock.seen) == 2
     assert skills.sync(settings, force=True, transport=mock)["state"] == "current" and len(mock.seen) == 3
+
+
+def test_same_commit_reindexes_after_local_read_policy_change_once_and_preserves_choices(settings, monkeypatch):
+    install_fake(settings)
+    skills.save_choices(settings, [MARKET], skills.choices(settings)["revision"])
+    before = skills.choices(settings)
+    mock = upstream(SHA, archive(manifest=V150))
+    with monkeypatch.context() as old:
+        old.setattr(skills, "READ_TOOLS", skills.READ_TOOLS - set(NEW_READS.values()))
+        old.setattr(skills, "KNOWN_TOOLS", skills.KNOWN_TOOLS - set(NEW_READS.values()))
+        assert skills.sync(settings, transport=mock)["state"] == "updated"
+        states = {row["name"]: row["state"] for row in skills.status(settings)["catalog"]}
+        assert states[ADS] == states[MARKET] == "unsupported"
+    # The local upgrade must bypass both the 15-minute check cache and the same-commit fast path.
+    result = skills.sync(settings, transport=mock)
+    assert result["state"] == "updated" and result["last_update"]["updated"] == [ADS, MARKET]
+    states = {row["name"]: row["state"] for row in skills.status(settings)["catalog"]}
+    assert states[ADS] == "on" and states[MARKET] == "off"
+    assert skills.choices(settings) == before
+    assert skills.sync(settings, transport=mock)["state"] == "recent"
+    assert skills.sync(settings, force=True, transport=mock)["state"] == "current"
+    assert mock.seen.count(skills.ARCHIVE_URL.format(ref=SHA)) == 2
 
 
 @pytest.mark.parametrize("problem", ["wrong_commit", "missing_body", "offline"])

@@ -107,21 +107,58 @@ def test_roster_snapshot_is_committed_under_its_own_short_lock(monkeypatch, sess
 def test_hourly_job(monkeypatch, settings, session_factory):
     enable(settings, hourly={"enabled": True})
     lanes_seen, sent = wire(monkeypatch, settings, session_factory)
+    scheduler.hourly_job(now=HOUR.replace(minute=0))
+    scheduler.hourly_job(now=HOUR - timedelta(seconds=1))
+    assert lanes_seen == [] and sent == []
     scheduler.hourly_job(now=HOUR)
+    scheduler.hourly_job(now=HOUR + timedelta(minutes=10))
     assert lanes_seen == ["hourly"] and len(sent) == 1
 
 
-def test_official_catalog_sync_runs_on_startup_and_hourly(monkeypatch, settings):
-    from jx_alert.sparkx import skills
+def test_hourly_recovery_waits_for_backoff_then_retries_once(monkeypatch, settings, session_factory):
+    enable(settings, hourly={"enabled": True})
+    lanes_seen, sent = wire(monkeypatch, settings, session_factory)
+    with monkeypatch.context() as patch:
+        patch.setattr(tasks, "run_lane", runner_for(calls=lanes_seen, error=ValueError("invalid response")))
+        scheduler.hourly_job(now=HOUR)
+    scheduler.hourly_job(now=HOUR + timedelta(minutes=10))
+    assert lanes_seen == ["hourly"] and not sent
+    for offset in (20, 30, 40, 50):
+        scheduler.hourly_job(now=HOUR + timedelta(minutes=offset))
+    assert lanes_seen == ["hourly", "hourly"] and len(sent) == 1
 
-    jobs, calls = {}, []
+
+def scheduled_jobs(monkeypatch, settings):
+    jobs = {}
     capture = SimpleNamespace(add_job=lambda fn, trigger, **kw: jobs.update({kw["id"]: (fn, trigger, kw)}),
                               start=lambda: None)
     monkeypatch.setattr(scheduler, "get_settings", lambda: settings.model_copy(update={"scheduler_enabled": True}))
     monkeypatch.setattr(scheduler, "init_db", lambda: None)
     monkeypatch.setattr(scheduler, "BlockingScheduler", lambda **kw: capture)
-    monkeypatch.setattr(skills, "sync", lambda config: calls.append(config) or {"state": "current"})
     scheduler.main()
+    return jobs
+
+
+def test_hourly_recovery_is_anchored_after_the_primary_run(monkeypatch, settings):
+    jobs = scheduled_jobs(monkeypatch, settings)
+    start = HOUR.replace(minute=0)
+    for key, minutes in (("hourly", [5, 65]), ("hourly_recovery", [15, 25, 35, 45, 55, 75])):
+        fn, trigger, options = jobs[key]
+        assert fn is scheduler.hourly_job and options["executor"] == "sparkx"
+        assert options["max_instances"] == 1 and options["coalesce"]
+        previous = None
+        for minute in minutes:
+            previous = trigger.get_next_fire_time(previous, previous or start)
+            assert previous == start + timedelta(minutes=minute)
+            assert previous.utcoffset() == timedelta(hours=8)
+
+
+def test_official_catalog_sync_runs_on_startup_and_hourly(monkeypatch, settings):
+    from jx_alert.sparkx import skills
+
+    calls = []
+    monkeypatch.setattr(skills, "sync", lambda config: calls.append(config) or {"state": "current"})
+    jobs = scheduled_jobs(monkeypatch, settings)
     fn, trigger, options = jobs["official_skills"]
     assert trigger.interval == timedelta(hours=1) and options["next_run_time"].utcoffset() == timedelta(0)
     assert options["max_instances"] == 1 and options.get("executor") != "sparkx"

@@ -207,6 +207,7 @@ def system_prompt(*, now, tool_names, skills_index, roster, directory, instructi
         f"- 可用的 SparkX {'工具' if write in {'plan', 'execute'} else '只读工具'}：{tools}；另有 read_skill 读取官方 Skill。\n"
         + rule +
         "- 调用 SparkX 工具前，先用 read_skill 读取对应的官方 Skill（get_ads_perf → sparkx-query-ads-performance，"
+        "get_ads_report → sparkx-query-ads-performance，get_aba_search_term_rank → sparkx-query-market-data，"
         "get_entity_metadata → sparkx-query-entity-metadata，get_operation_log → sparkx-query-operation-log），"
         "并按 Skill 的要求读取参考文件（例如 references/platform-notes.md）；同一次对话中读过的内容不必重复读取。\n"
         "- 按 Skill 和工具说明构造查询，遵守每次结果 meta.hint 里的提示；分页没取完不要当作全部；"

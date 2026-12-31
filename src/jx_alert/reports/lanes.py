@@ -87,6 +87,12 @@ def delivery_window(key, payload, now):
             created = datetime.fromisoformat(payload["jx_created_at"])
             if created.tzinfo is None or not key.startswith(f"{PREFIX}hourly:{payload['jx_slot']}:"):
                 raise ValueError
+            # A later extension of the window must not revive an older alert.
+            # Legacy rows have only a TTL and still go through the live check below.
+            if "jx_hourly_until" in payload:
+                until = datetime.fromisoformat(payload["jx_hourly_until"])
+                if until.tzinfo is None or instant >= until:
+                    return "EXPIRED", None
         except (KeyError, TypeError, ValueError):
             return "EXPIRED", None
         return ("READY", None) if timedelta() <= instant - created <= HOURLY_TTL else ("EXPIRED", None)
@@ -130,6 +136,10 @@ def delivery_blocked(settings, key, payload, now):
         return "该通知已停用，保留记录不补发"
     if delivery_window(key, payload, now)[0] != "READY":
         return "已过发送时段，保留记录不补发"
+    if lane == "hourly":
+        instant = now.replace(tzinfo=timezone.utc) if now.tzinfo is None else now
+        if not in_hours(config, instant):
+            return "已过发送时段，保留记录不补发"
     kind = (delivery.get("role") or "").rsplit("_", 1)[-1]
     flag = {"group": "to_group", "lead": "to_lead", "operator": "to_operators"}.get(kind)
     if flag is None or not config.get(flag):
@@ -197,6 +207,8 @@ def _receipt(db, lane, status, now, *, started_timer=None, **metadata):
     instant = _utc(now)
     # Match MariaDB's whole-second timestamps, including when the scheduler clock is injected.
     elapsed = 0 if started_timer is None else int(monotonic() - started_timer)
+    if started_timer is not None:
+        metadata["elapsed_seconds"] = elapsed
     job = SyncJob(job_type=JOBS[lane], status=status, started_at=instant,
                   finished_at=instant + timedelta(seconds=elapsed),
                   store_count=metadata.pop("store_count", 0), metadata_json=metadata)
@@ -343,7 +355,7 @@ def _failure(exc):
         return {"error": exc.code, "message": exc.message}
     if isinstance(exc, DeepSeekError):
         return {"error": "DEEPSEEK_FAILED", "message": str(exc)[:200]}
-    if isinstance(exc, tasks.ReviewOutputError):
+    if isinstance(exc, tasks.ReportOutputError):
         return {"error": exc.code, "message": str(exc)}
     return {"error": "AGENT_OUTPUT_INVALID", "message": "DeepSeek 的输出不符合约定格式，稍后重试。"}
 
@@ -613,6 +625,7 @@ def _labels(result, directory):
 
 
 def run_hourly(db, settings, *, now, runner=None):
+    started_timer = monotonic()
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("Lanes require a timezone-aware clock")
     config = lane_settings.load(settings)["lanes"]["hourly"]
@@ -643,12 +656,15 @@ def run_hourly(db, settings, *, now, runner=None):
                       alerted=frozenset(alerted_today(db, marketplace_day)))
     except (SparkXError, DeepSeekError, ValueError) as exc:
         failure = _failure(exc)
-        _receipt(db, "hourly", "FAILED", now, slot=slot, **failure)
+        _receipt(db, "hourly", "FAILED", now, started_timer=started_timer, slot=slot, **failure)
         return {"status": "FAILED", **failure}
     directory = directory_module.load(settings)
     findings = [item for item in result["findings"] if directory_module.monitored(directory, item["pid"])]
     names, operators = _labels(result, directory)
-    extra = {"jx_slot": slot, "jx_marketplace_day": marketplace_day}
+    midnight = datetime.combine(now.astimezone(BEIJING).date(), time.min, BEIJING)
+    until = midnight + timedelta(hours=config["end_hour"])  # 24 closes at the next midnight.
+    extra = {"jx_slot": slot, "jx_marketplace_day": marketplace_day,
+             "jx_hourly_until": until.astimezone(timezone.utc).isoformat()}
     ids, alerted, files = [], set(), []
     missing_attachments = 0
     if findings:
@@ -693,10 +709,21 @@ def run_hourly(db, settings, *, now, runner=None):
                         missing_attachments += 1
                     alerted.update(tasks.finding_key(item) for item in own)
     db.flush()
-    _receipt(db, "hourly", "SUCCEEDED", now, slot=slot, marketplace_day=marketplace_day, outbox_ids=ids,
-             alerted=sorted(alerted), findings=len(findings), dropped=result.get("dropped", 0), files=files,
-             missing_attachments=missing_attachments, store_count=len(result["profiles"]), **_summary(result))
-    return {"status": "QUEUED" if ids else "NO_FINDINGS", "outbox_ids": ids}
+    dropped = result.get("dropped", 0)
+    outcome = {}
+    unrouted = {tasks.finding_key(item) for item in findings} - alerted
+    if unrouted:
+        outcome.update(reason="PARTIAL_ROUTING" if ids else "UNROUTED",
+                       message=f"{len(unrouted)} 项未入队，请核对接收人及店铺映射。")
+    elif not ids and dropped:
+        outcome.update(reason="FILTERED", message=f"{dropped} 项未通过数据核验，无新增提醒。")
+    elif not ids:
+        outcome.update(reason="NO_FINDINGS")
+    _receipt(db, "hourly", "SUCCEEDED", now, started_timer=started_timer, slot=slot,
+             marketplace_day=marketplace_day, outbox_ids=ids, alerted=sorted(alerted),
+             findings=len(findings), dropped=dropped, files=files, missing_attachments=missing_attachments,
+             store_count=len(result["profiles"]), **outcome, **_summary(result))
+    return {"status": "QUEUED" if ids else outcome["reason"], "outbox_ids": ids}
 
 
 # ---------------------------------------------------------------- console preview

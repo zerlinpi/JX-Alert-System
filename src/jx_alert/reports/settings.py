@@ -75,24 +75,37 @@ def validate(lanes):
     return lanes
 
 
-def _current(saved, lane):
-    values = {key: value for key, value in (saved or {}).items() if key not in _RETIRED}
-    return {**DEFAULTS[lane], **values}
+def _current(saved):
+    """Upgrade only fields absent in earlier releases. Never infer destinations."""
+    if (not isinstance(saved, dict) or set(saved) != set(LANES)
+            or not all(isinstance(value, dict) for value in saved.values())):
+        raise ValueError
+    lanes = {lane: {key: value for key, value in fields.items() if key not in _RETIRED}
+             for lane, fields in saved.items()}
+    if all("prompt" not in fields for fields in lanes.values()):
+        for fields in lanes.values():
+            fields["prompt"] = ""
+        if all("mention_operators" not in fields for fields in lanes.values()):
+            for fields in lanes.values():
+                fields["mention_operators"] = True
+    # Daily mentions were introduced later than review and hourly mentions.
+    lanes["daily"].setdefault("mention_operators", True)
+    return validate(lanes)
 
 
 def load(settings):
     try:
-        data = private_file.read_json(_path(settings), max_bytes=128 * 1024)
-        if data is None:
+        path = _path(settings)
+        data = private_file.read_json(path, max_bytes=128 * 1024)
+        # read_json also returns None for a literal JSON null in an existing file.
+        if data is None and not path.exists():
             return {"version": 1, "revision": _EMPTY_REVISION, "updated_at": None,
                     "lanes": {lane: dict(values) for lane, values in DEFAULTS.items()}}
-        if (not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("revision"), str)
+        if (not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1
+                or not isinstance(data.get("revision"), str)
                 or not _REVISION.fullmatch(data["revision"])):
             raise ValueError
-        # Fields added by later releases start from their default value.
-        lanes = {lane: _current((data.get("lanes") or {}).get(lane, {}), lane) for lane in LANES}
-        validate(lanes)
-        return {**data, "lanes": lanes}
+        return {**data, "lanes": _current(data.get("lanes"))}
     except (OSError, ValueError, TypeError, AttributeError):
         raise SettingsError() from None
 
@@ -103,11 +116,8 @@ def save(settings, payload):
     if not isinstance(payload["revision"], str) or not _REVISION.fullmatch(payload["revision"]):
         raise SettingsError("页面配置版本无效，请刷新。", 400)
     try:
-        if any(set(payload["lanes"][lane]) - set(DEFAULTS[lane]) for lane in LANES):
-            raise ValueError
-        lanes = validate({lane: {**DEFAULTS[lane], **payload["lanes"][lane]} for lane in LANES})
-        for lane in LANES:
-            lanes[lane]["prompt"] = lanes[lane]["prompt"].strip()
+        checked = validate(payload["lanes"])
+        lanes = {lane: {**fields, "prompt": fields["prompt"].strip()} for lane, fields in checked.items()}
     except (ValueError, TypeError, KeyError, AttributeError):
         raise SettingsError("请核对开关、发送对象、阈值与任务说明（低花费须小于高花费，时段 0–24 点，"
                             f"任务说明不超过 {MAX_PROMPT} 字）。", 400) from None

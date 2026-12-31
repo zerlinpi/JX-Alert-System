@@ -144,6 +144,40 @@ def test_overview_distinguishes_generation_from_feishu_delivery(console, session
     assert listing[ids[1]]["status"] == "REJECTED"
 
 
+def test_overview_includes_hourly_reason_and_measured_duration(console, session_factory):
+    from jx_alert.storage.models import SyncJob
+
+    login(console)
+    with session_factory() as db:
+        db.add(SyncJob(job_type="jx_hourly", status="SUCCEEDED", metadata_json={
+            "outbox_ids": [], "findings": 0, "dropped": 0, "sparkx_calls": 3}))
+        db.commit()
+        previous = console.get("/console/api/overview").json()["lanes"]["hourly"]["last"]
+        assert previous["reason"] == "NO_FINDINGS" and previous["elapsed_seconds"] is None
+        db.add(SyncJob(job_type="jx_hourly", status="SUCCEEDED", metadata_json={
+            "outbox_ids": [], "findings": 2, "dropped": 0, "sparkx_calls": 6, "elapsed_seconds": 64,
+            "reason": "UNROUTED", "message": "没有可用收件人。"}))
+        db.commit()
+    current = console.get("/console/api/overview").json()["lanes"]["hourly"]["last"]
+    assert current["findings"] == 2 and current["elapsed_seconds"] == 64
+    assert current["reason"] == "UNROUTED" and current["message"] == "没有可用收件人。"
+    assert current["queued"] == 0 and current["delivery"] == {}
+
+
+def test_legacy_no_findings_requires_positive_evidence_and_no_conflicting_reason():
+    from jx_alert.admin_console import _run_reason
+
+    old = {"outbox_ids": [], "findings": 0, "dropped": 0, "sparkx_calls": 2}
+    assert _run_reason("review", "SUCCEEDED", old) is None
+    assert _run_reason("hourly", "FAILED", old) is None
+    for key in old:
+        assert _run_reason("hourly", "SUCCEEDED", {k: v for k, v in old.items() if k != key}) is None
+    for changes in ({"outbox_ids": [0]}, {"findings": 2}, {"dropped": 1}, {"sparkx_calls": 0},
+                    {"findings": False}, {"sparkx_calls": True}, {"error": "TIMEOUT"}, {"elapsed_seconds": 0}):
+        assert _run_reason("hourly", "SUCCEEDED", {**old, **changes}) is None
+    assert _run_reason("hourly", "SUCCEEDED", {**old, "reason": "FILTERED"}) == "FILTERED"
+
+
 def test_secrets_are_write_only(console):
     headers = login(console)
     view = console.get("/console/api/sparkx").json()

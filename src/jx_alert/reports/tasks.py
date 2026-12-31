@@ -10,6 +10,7 @@ category is alerted once per day and every row can be traced to a SparkX result.
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import math
 import re
 
 from jx_alert.ai import agent
@@ -31,12 +32,17 @@ _STORES_LINE = re.compile(r"^\s*JX_STORES\s*[:：]\s*(.*)$", re.MULTILINE)
 _EMPTY_REVIEW = re.compile(r"JX_STORES\s*[:：]\s*无")
 
 
-class ReviewOutputError(ValueError):
-    """A safe, specific failure reason for a review rejected before delivery."""
+class ReportOutputError(ValueError):
+    """A safe, specific failure reason for a report rejected before delivery."""
 
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
+
+
+class ReviewOutputError(ReportOutputError):
+    """Review rejected before delivery."""
+
 
 DEFAULT_PROMPTS = {
     "daily": """请按下面的口径和结构写日报。
@@ -190,8 +196,12 @@ def task_message(lane, config, *, now, monitored, alerted=(), review_window=None
             "提醒规则（金额 USD，广告订单 = Conversions）：\n" + rules + "\n"
             f"今天已经提醒过、本次不要再列出的（profileId:campaignId:类型）：{seen}\n"
             "可以用 get_ads_perf 的 filters 按花费、订单直接过滤，减少返回行数。\n"
-            "用 get_ads_perf 查询美西当天 campaign，明确传 profileIds，select 包含 profile.profileId_、"
-            "campaign.campaignId_ 和 campaign.campaignName_，每条提醒的店铺与活动 ID 必须来自同一条返回记录。\n"
+            "必须用 get_ads_perf 查询全部监控店铺，美西当天 dateStart=dateEnd，factEntity=campaign，"
+            "每个活动一行当日累计，不拆分小时。明确传 profileIds，select 包含 profile.profileId_、"
+            "campaign.campaignId_、campaign.campaignName_、campaign.campaignState_，"
+            'filters 限定 "campaign.campaignState_":"enabled"，metrics 包含 Spend、Clicks、Conversions、Sales。'
+            "每条提醒的店铺、活动 ID 和各项数值必须来自同一条返回记录。金额照抄，缺值不填零。"
+            "若 hasNextPage 为 true，按活动 ID 排序取齐所有页。\n"
             "最终回答只输出一个 JSON 对象，不要任何其他文字或代码块，格式："
             '{"marketplace_date":"YYYY-MM-DD","findings":[{"profile_id":123,"campaign_id":"456",'
             '"campaign_name":"…","category":"high_spend_no_conversion","spend":31.2,"clicks":20,"orders":0,'
@@ -229,7 +239,7 @@ def parse_json(content):
 def _number(value, *, optional=False):
     if value is None and optional:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or value < 0:
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
         raise ValueError("bad number")
     return float(value)
 
@@ -247,9 +257,24 @@ def _consistent(category, row, config):
     return spend < high and orders >= config["min_orders_good"] and acos is not None and acos <= config["acos_good"]
 
 
+def _campaign_snapshot(row, campaign_id):
+    spend = _number(row.get("Spend"))
+    clicks = _number(row.get("Clicks"))
+    orders = _number(row.get("Conversions"))
+    sales = _number(row.get("Sales"), optional=True)
+    if not clicks.is_integer() or not orders.is_integer():
+        raise ValueError("non-integral count")
+    name = row.get("campaignName")
+    return {"campaign": name.strip()[:120] if isinstance(name, str) and name.strip() else campaign_id,
+            "spend": spend, "clicks": clicks, "orders": orders, "sales": sales,
+            "acos": _number(spend / sales * 100) if sales else None,
+            "cvr": _number(orders / clicks * 100) if clicks else None}
+
+
 def _observed_hourly_campaigns(summary, day, monitored):
-    """Match an activity to its requested store in a SparkX row for the current Pacific day."""
+    """Keep individual Pacific-day snapshots. Never add pages, hours or repeated calls together."""
     campaigns = {}
+    queried = set()
     calls = zip(summary.get("tools_used") or (), summary.get("requests") or (), summary.get("evidence") or ())
     for tool, request, text in calls:
         if (tool != coverage.TOOL or not isinstance(request, dict) or request.get("factEntity") != "campaign"
@@ -257,23 +282,45 @@ def _observed_hourly_campaigns(summary, day, monitored):
             continue
         start = coverage._day(request.get("dateStart"))
         end = coverage._day(request.get("dateEnd"))
-        if start is None or end is None or not start <= day <= end:
+        if start != day or end != day or request.get("timeGranularity") == "hourly":
             continue
         requested = {source_profile_id(profile) for profile in request["profileIds"]} & monitored
-        rows, _ = coverage._result(text)
-        for row in rows or ():
-            source_day = coverage._day(row.get("date")) if "date" in row else (day if start == end else None)
+        rows, complete = coverage._result(text)
+        if not requested or rows is None:
+            continue
+        filters = request.get("filters") or {}
+        if not isinstance(filters, dict) or "hour" in filters:
+            continue
+        observed = not rows and request.get("page", 1) == 1
+        for row in rows:
+            source_day = coverage._day(row["date"]) if "date" in row else day
             profile = source_profile_id(row.get("profileId"))
             campaign = row.get("campaignId")
-            if profile not in requested or source_day != day or type(campaign) not in (int, str):
+            if (profile not in requested or source_day != day or "hour" in row
+                    or type(campaign) not in (int, str)):
                 continue
             key = profile, str(campaign).strip()
-            name = row.get("campaignName")
-            if isinstance(name, str) and name.strip():
-                campaigns[key] = name.strip()
+            # An explicit state always wins over a request filter, even on a repeated query.
+            state = row.get("campaignState", filters.get("campaign.campaignState_"))
+            if state not in ("enabled", "paused", "archived"):
+                continue
+            if state != "enabled":
+                campaigns[key] = None
+                observed = True
+                continue
+            try:
+                snapshot = _campaign_snapshot(row, key[1])
+            except (ValueError, OverflowError):
+                continue
+            observed = True
+            # A conflicting result is not evidence for choosing whichever version matches the model.
+            if key not in campaigns or campaigns[key] == snapshot:
+                campaigns[key] = snapshot
             else:
-                campaigns.setdefault(key, None)
-    return campaigns
+                campaigns[key] = None
+        if observed and complete:
+            queried.update(requested)
+    return campaigns, queried
 
 
 def hourly_findings(value, summary, *, day, monitored, config, alerted):
@@ -281,24 +328,28 @@ def hourly_findings(value, summary, *, day, monitored, config, alerted):
     rows = value.get("findings")
     if not isinstance(rows, list):
         raise ValueError("findings must be a list")
-    campaigns = _observed_hourly_campaigns(summary, day, monitored)
-    kept, dropped, keys = [], 0, set()
+    campaigns, queried = _observed_hourly_campaigns(summary, day, monitored)
+    kept, dropped, keys = [], max(0, len(rows) - 300), set()
     for item in rows[:300]:
         try:
             pid = str(item["profile_id"])
             cid = str(item["campaign_id"]).strip()
             category = item["category"]
-            if ((pid, cid) not in campaigns or category not in CATEGORIES or not re.fullmatch(r"[0-9A-Za-z_-]{1,40}", cid)):
+            source = campaigns.get((pid, cid))
+            if not source or category not in CATEGORIES or not re.fullmatch(r"[0-9A-Za-z_-]{1,40}", cid):
                 raise ValueError("untraceable")
-            row = {"pid": pid, "campaign_id": cid, "category": category,
-                   "campaign": str(campaigns[(pid, cid)] or item.get("campaign_name") or cid)[:120],
-                   "spend": _number(item.get("spend")), "clicks": _number(item.get("clicks")),
-                   "orders": _number(item.get("orders")), "sales": _number(item.get("sales"), optional=True),
-                   "acos": _number(item.get("acos"), optional=True), "cvr": _number(item.get("cvr"), optional=True),
+            if any(_number(item.get(field)) != source[field] for field in ("orders", "clicks")):
+                raise ValueError("count mismatch")
+            for field in ("spend", "sales"):
+                if field == "sales" and item.get(field) is None:
+                    continue
+                if source[field] is None or abs(_number(item.get(field)) - source[field]) > 0.005:
+                    raise ValueError("amount mismatch")
+            row = {**source, "pid": pid, "campaign_id": cid, "category": category,
                    "suggestion": str(item.get("suggestion") or "")[:80]}
             if not _consistent(category, row, config):
                 raise ValueError("rule mismatch")
-        except (KeyError, TypeError, ValueError, AttributeError):
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
             dropped += 1
             continue
         key = finding_key(row)
@@ -306,6 +357,8 @@ def hourly_findings(value, summary, *, day, monitored, config, alerted):
             continue
         keys.add(key)
         kept.append(row)
+    if not kept and queried != monitored:
+        raise ReportOutputError("HOURLY_EVIDENCE_MISSING", "缺少部分监控店铺的美西当日活动查询结果。")
     return kept, dropped
 
 
@@ -424,6 +477,8 @@ def run_lane(settings, lane, config, *, now, directory, alerted=frozenset(), on_
         except ValueError:
             value = _repair_json(client, summary["content"])
         local = marketplace_now(now)
+        if coverage._day(value.get("marketplace_date")) != local.date():
+            raise ReportOutputError("HOURLY_DATE_MISMATCH", "小时监控返回的日期与美西当日不一致。")
         findings, dropped = hourly_findings(value, summary, day=local.date(), monitored=monitored,
                                             config=config, alerted=alerted)
         result.update(findings=findings, dropped=dropped, note=str(value.get("note") or "")[:200],

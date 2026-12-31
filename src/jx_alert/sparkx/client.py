@@ -20,13 +20,11 @@ import httpx
 
 _LOG = logging.getLogger(__name__)
 SPARKX_MCP_URL = "https://mcp.sparkx.cn/mcp"
-# Read-only data tools of SparkX AI MCP. Skill-platform tools are not offered. The two market tools
-# (SQP/ABA search terms, peer benchmarks; official skill sparkx-query-market-data) are read tools that
-# SparkX lists only for tokens with the sqp:read / benchmark:read scopes; like every tool here they are
-# offered only when SparkX also marks them readOnlyHint=true.
+# Only offer these data tools when SparkX lists them for this token with readOnlyHint=true.
+# Report lists and ABA ranks use the performance read scope. SQP and benchmarks need extra scopes.
 READ_TOOLS = frozenset({"get_user_authorized_context", "get_ads_perf", "get_entity_metadata", "get_operation_log",
                         "get_amc_audience_perf", "get_ai_group_template", "get_market_search_perf",
-                        "get_peer_benchmark"})
+                        "get_peer_benchmark", "get_ads_report", "get_aba_search_term_rank"})
 # Owner decision (Nov 2026): the ad-changing tools of the official write Skills (edit ads, create
 # campaigns, managed groups, keyword lists). Offered only in write mode — the owner's 「广告写入」
 # switch is on and a 负责人 asks the Feishu bot — and every call goes through the confirmation gate

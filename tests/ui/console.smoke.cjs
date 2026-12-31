@@ -92,7 +92,9 @@ const responses = {
                sparkx_calls: 6, tokens: 183000, model: "deepseek-flash" } },
              review: { enabled: true, last: { status: "SUCCEEDED", at: "2026-12-04T00:30:00Z",
                report_date: "2026-12-03", cutoff_hour: 14, hours_checked_at: "2026-12-04T01:07:03Z" } },
-             hourly: { enabled: false, last: null, start_hour: 9, end_hour: 24 } },
+             hourly: { enabled: false, start_hour: 9, end_hour: 24, last: { status: "SUCCEEDED", findings: 3,
+               elapsed_seconds: 80, reason: "PARTIAL_ROUTING", message: "1 项未入队，请核对接收人及店铺映射。",
+               delivery: { total: 2, delivered: 2 } } } },
     recent: [{ created_at: "2026-11-24T00:31:00Z", lane: "08:30 日报", recipient: "负责人：老板", status: "DELIVERED" }], csrf: "a".repeat(64) }),
   "GET /console/api/stores": () => ({ revision: "0".repeat(64), roster_at: "2026-11-24T00:30:00Z", rows: storeRows() }),
   "GET /console/api/members": () => ({ members: [{ id: "ou_op1", name: "皮泽霖" }, { id: "ou_op2", name: "高爽" }] }),
@@ -206,6 +208,10 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
     $("lane-rows").rows[1].cells[4].textContent.includes("美西报表日 2026-12-03 14:00 前")
     && $("lane-rows").rows[1].cells[4].textContent.includes("小时数据核验（北京）12/04 09:07")
     && !$("lane-rows").rows[0].cells[4].textContent.includes("小时数据核验")]);
+  checks.push(["hourly results separate findings from delivery and flag missing routes",
+    $("lane-rows").rows[2].cells[4].textContent.includes("筛出 3 项；用时 1 分 20 秒；1 项未入队")
+    && $("lane-rows").rows[2].cells[5].textContent === "送达 2/2 条 · 部分提醒无可用收件人"
+    && $("lane-rows").rows[2].cells[5].querySelector(".badge.warn") !== null]);
 
   click(doc.querySelector('[data-view="stores"]'));
   await tick();
@@ -258,9 +264,30 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
   checks.push(["default task text shown", dailyPrompt.value === "日报默认说明"
     && doc.querySelector('[data-prompt-state="daily"]').textContent === "使用默认说明"]);
   checks.push(["no unsaved changes yet", $("lanes-savebar").hidden]);
+  const settingsTab = name => doc.querySelector('[data-settings="' + name + '"]');
+  const editRule = lane => $("rule-" + lane).querySelector("button");
+  checks.push(["rule summary shows real schedules and missing lead", $("rule-rows").rows.length === 3
+    && $("rule-hourly").textContent.includes("09:00–24:00") && $("rule-review").textContent.includes("广告负责人未设置")
+    && !$("edit-daily").hidden && $("edit-review").hidden && $("edit-hourly").hidden]);
+  click(editRule("hourly"));
+  const groupChoice = $("edit-hourly").querySelector('input[name="to_group"]');
+  const mentionChoice = $("edit-hourly").querySelector('input[name="mention_operators"]');
+  groupChoice.checked = false; change(groupChoice);
+  checks.push(["only one rule expands and group mentions follow the group switch", $("edit-daily").hidden
+    && !$("edit-hourly").hidden && editRule("hourly").getAttribute("aria-expanded") === "true"
+    && mentionChoice.disabled && mentionChoice.checked && !$("rule-hourly").textContent.includes("通知群")]);
+  click(settingsTab("recipients"));
+  checks.push(["recipient tab preserves draft", !$("recipient-settings").hidden && $("lanes-form").hidden
+    && settingsTab("rules").textContent.includes("未保存")]);
+  click(settingsTab("rules"));
+  checks.push(["returning to rules retains edits", !groupChoice.checked && !$("edit-hourly").hidden]);
+  click($("lanes-revert"));
+  checks.push(["revert restores rule summary and mention choice", groupChoice.checked && !mentionChoice.disabled
+    && $("rule-hourly").textContent.includes("通知群") && !$("rule-count").textContent.includes("未保存")]);
+  click(editRule("review"));
   const weekly = doc.querySelector('#lanes-form [data-lane="review"] input[name="weekly"]');
   weekly.checked = true; change(weekly);
-  checks.push(["unsaved changes appear", !$("lanes-savebar").hidden]);
+  checks.push(["unsaved changes appear", !$("lanes-savebar").hidden && $("rule-review").textContent.includes("每周一")]);
   click($("lanes-revert"));
   checks.push(["revert restores the saved form", $("lanes-savebar").hidden && !weekly.checked]);
   const reviewPrompt = doc.querySelector('#lanes-form [data-lane="review"] textarea[name="prompt"]');

@@ -16,8 +16,10 @@ from lane_fakes import HOUR, SEND
 from sparkx_fake import PROFILES, FakeSparkX, ScriptedDeepSeek, install, reply, result
 
 HOURLY = lane_settings.DEFAULTS["hourly"]
-ROWS = [{"profileId": 102, "campaignId": 9001, "campaignName": "SP-Auto", "Spend": 41.2, "Clicks": 28, "Conversions": 0},
-        {"profileId": 101, "campaignId": 9002, "campaignName": "SP-Exact", "Spend": 12.5, "Clicks": 19, "Conversions": 0}]
+ROWS = [{"profileId": 102, "campaignId": 9001, "campaignName": "SP-Auto", "campaignState": "enabled",
+         "Spend": 41.2, "Clicks": 28, "Conversions": 0, "Sales": 0},
+        {"profileId": 101, "campaignId": 9002, "campaignName": "SP-Exact", "campaignState": "enabled",
+         "Spend": 12.5, "Clicks": 19, "Conversions": 0, "Sales": 0}]
 
 
 @pytest.fixture(autouse=True)
@@ -243,6 +245,7 @@ def test_hourly_task_carries_the_thresholds_and_what_was_already_alerted():
     assert "花费 ≥ $30 且广告订单 = 0" in text and "点击 ≥ 15" in text and "ACOS ≤ 20%" in text
     assert "101:9:low_spend_no_conversion" in text and '"findings"' in text
     assert "profile.profileId_" in text and "同一条返回记录" in text
+    assert "campaign.campaignState_" in text and "Spend、Clicks、Conversions、Sales" in text
 
 
 def test_the_review_store_line_is_removed_and_limited_to_monitored_stores():
@@ -267,6 +270,80 @@ def _hourly_query(**changes):
 def _hourly_evidence(*, rows=ROWS, tool="get_ads_perf", **request):
     return {"tools_used": [tool], "requests": [_hourly_query(**request)],
             "evidence": [json.dumps({"data": {"rows": rows}})]}
+
+
+def _check_hourly(source, **changes):
+    finding = {"profile_id": 102, "campaign_id": "9001", "category": "high_spend_no_conversion",
+               "spend": 41.2, "clicks": 28, "orders": 0, "sales": 0, **changes}
+    return tasks.hourly_findings({"findings": [finding]}, source, day=date(2026, 11, 23),
+                                 monitored={"101", "102"}, config=HOURLY, alerted=set())
+
+
+@pytest.mark.parametrize("changes", [
+    {"spend": 75}, {"orders": 1}, {"clicks": 42}, {"sales": 123},
+    {"spend": float("inf")}, {"clicks": True}, {"sales": 10**400},
+])
+def test_hourly_claims_must_match_source(changes):
+    assert _check_hourly(_hourly_evidence(), **changes) == ([], 1)
+
+
+@pytest.mark.parametrize("changes", [
+    {"campaignState": "paused"}, {"campaignState": "archived"}, {"campaignState": None},
+    {"Spend": None}, {"Spend": 2.5}, {"Spend": float("nan")}, {"Clicks": 28.1},
+    {"Conversions": None}, {"Conversions": 1}, {"hour": 16}, {"Sales": None},
+])
+def test_hourly_invalid_or_conflicting_sources_are_not_alerts(changes):
+    assert _check_hourly(_hourly_evidence(rows=[{**ROWS[0], **changes}, ROWS[1]])) == ([], 1)
+
+
+def test_hourly_recomputes_ratios_and_checks_enabled_even_on_repeated_calls():
+    row = {**ROWS[0], "Conversions": 2, "Sales": 50}
+    answer = dict(orders=2, sales=50, category="high_spend_low_conversion", acos=1, cvr=80)
+    source = _hourly_evidence(rows=[row, row])
+    kept, dropped = _check_hourly(source, **answer)
+    assert dropped == 0 and len(kept) == 1
+    assert kept[0]["acos"] == pytest.approx(82.4) and kept[0]["cvr"] == pytest.approx(200 / 28)
+    assert _check_hourly(_hourly_evidence(rows=[row, {**row, "Spend": 41.3}]), **answer) == ([], 1)
+    # An invented ACOS must not turn efficient traffic into a loss.
+    assert _check_hourly(_hourly_evidence(rows=[{**row, "Sales": 500}]), **{**answer, "sales": 500,
+                                                                          "acos": 100}) == ([], 1)
+    filters = {"campaign.campaignState_": "enabled"}
+    no_state = {k: v for k, v in row.items() if k != "campaignState"}
+    assert _check_hourly(_hourly_evidence(rows=[no_state], filters=filters), **answer)[1] == 0
+    assert _check_hourly(_hourly_evidence(rows=[{**row, "campaignState": "paused"}],
+                                           filters=filters), **answer) == ([], 1)
+
+
+@pytest.mark.parametrize("bad", [
+    {}, _hourly_evidence(tool="get_entity_metadata"), _hourly_evidence(rows=[], profileIds=[101]),
+    _hourly_evidence(timeGranularity="hourly"), _hourly_evidence(filters={"hour": {"<": 3}}),
+    {**_hourly_evidence(), "evidence": ['{"isError":true,"data":{"rows":[]}}']},
+])
+def test_empty_hourly_answer_needs_a_successful_query_for_the_scope(bad):
+    with pytest.raises(tasks.ReportOutputError) as failure:
+        tasks.hourly_findings({"findings": []}, bad, day=date(2026, 11, 23), monitored={"101", "102"},
+                              config=HOURLY, alerted=set())
+    assert failure.value.code == "HOURLY_EVIDENCE_MISSING"
+
+
+@pytest.mark.parametrize(("date_value", "query", "error"), [
+    ("2026-11-22", True, "HOURLY_DATE_MISMATCH"), (None, True, "HOURLY_DATE_MISMATCH"),
+    ("2026-11-23", False, "HOURLY_EVIDENCE_MISSING"), ("2026-11-23", True, None),
+])
+def test_hourly_run_requires_a_query_and_pacific_date_even_without_alerts(monkeypatch, settings, date_value, query, error):
+    install(monkeypatch, FakeSparkX(), agent)
+    calls = [reply(calls=[("get_ads_perf", _hourly_query(profileIds=list(PROFILES)))])] if query else []
+    client = ScriptedDeepSeek(calls + [reply(json.dumps({"marketplace_date": date_value, "findings": []}))])
+
+    def run():
+        return tasks.run_lane(settings, "hourly", HOURLY, now=HOUR, directory=stores.load(settings),
+                              client_factory=lambda s: client)
+    if error:
+        with pytest.raises(tasks.ReportOutputError) as failure:
+            run()
+        assert failure.value.code == error
+    else:
+        assert run()["findings"] == []
 
 
 def test_hourly_findings_must_be_traceable_consistent_and_new():
@@ -305,8 +382,16 @@ def test_hourly_evidence_requires_the_same_date_and_a_store_in_the_campaign_requ
     value = {"findings": [
         {"profile_id": 102, "campaign_id": "9001", "category": "high_spend_no_conversion", "spend": 41.2,
          "clicks": 28, "orders": 0}]}
-    assert tasks.hourly_findings(value, _hourly_evidence(**source), day=date(2026, 11, 23),
+    # One other complete campaign query returned no rows, so we can distinguish
+    # a rejected finding from a failed run that must be retried.
+    partial = _hourly_evidence(**source)
+    answered = _hourly_evidence(rows=[])
+    evidence = {key: partial[key] + answered[key] for key in answered}
+    assert tasks.hourly_findings(value, evidence, day=date(2026, 11, 23),
                                  monitored={"101", "102"}, config=HOURLY, alerted=set()) == ([], 1)
+    with pytest.raises(tasks.ReportOutputError):
+        tasks.hourly_findings(value, partial, day=date(2026, 11, 23),
+                              monitored={"101", "102"}, config=HOURLY, alerted=set())
 
 
 def test_daily_run_lets_deepseek_query_sparkx_with_the_servers_own_tools(monkeypatch, settings):

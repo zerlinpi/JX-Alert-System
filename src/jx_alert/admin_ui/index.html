@@ -11,9 +11,12 @@
 </head>
 <body class="app">
   <a class="skip" href="#workspace">跳到主要内容</a>
-  <aside class="sidebar" aria-label="导航">
+  <header class="masthead">
     <a class="brand" href="/console/"><span class="brand-mark" aria-hidden="true">JX</span>
-      <span><strong>JX 广告监控台</strong><small>SparkX · DeepSeek · 飞书</small></span></a>
+      <strong>广告监控台</strong></a>
+    <button type="button" id="logout" class="nav-logout">退出登录</button>
+  </header>
+  <aside class="sidebar" aria-label="导航">
     <nav class="nav" aria-label="工作区">
       <p class="nav-group">工作台</p>
       <button type="button" data-view="overview" aria-current="page"><span class="nav-icon" aria-hidden="true">◎</span>概览</button>
@@ -26,7 +29,6 @@
       <p class="nav-group">记录</p>
       <button type="button" data-view="deliveries"><span class="nav-icon" aria-hidden="true">☰</span>发送记录</button>
     </nav>
-    <button type="button" id="logout" class="nav-logout">退出登录</button>
   </aside>
 
   <div class="main">
@@ -99,13 +101,16 @@
 
       <!-- ============================================================ 通知与报告 -->
       <section data-panel="notifications" hidden data-title="通知与报告"
-               data-subtitle="三条通知默认全部开启：DeepSeek 按下面的任务说明调用 SparkX 查询并撰写，结果发到通知群和负责人。">
+               data-subtitle="按北京时间发送，广告数据按美国西部时间统计。">
         <div id="notifications-status" class="notice" role="status" hidden></div>
-        <h2 class="section-title">接收对象</h2>
-        <div class="grid-2">
+        <div class="settings-nav" role="group" aria-label="飞书通知设置">
+          <button type="button" aria-pressed="true" aria-controls="lanes-form" data-settings="rules">通知规则</button>
+          <button type="button" aria-pressed="false" aria-controls="recipient-settings" data-settings="recipients">接收人与群聊</button>
+        </div>
+        <div class="grid-2" id="recipient-settings" hidden>
           <section class="panel" aria-labelledby="group-title">
             <div class="panel-head"><div><h2 id="group-title">通知群</h2>
-              <p class="muted">群消息和群内 @机器人 问答都用这个群；负责人和运营从群成员中选择。</p></div></div>
+              <p class="muted">群通知和群内问答使用此群。负责人和运营从群成员中选择。</p></div></div>
             <div class="panel-body">
               <div class="kv"><span class="muted">当前</span><strong id="current-group">—</strong>
                 <button type="button" class="button secondary small" id="load-groups">更换</button></div>
@@ -130,12 +135,17 @@
           </section>
         </div>
 
-        <h2 class="section-title">通知</h2>
-        <p class="muted section-note">日报和实时监控附带 Excel。复盘明细与 Excel 通过私聊发送，广告负责人收完整复盘，运营收自己负责的店铺。管理员可在「发送记录 → Excel 存档」下载。</p>
         <form id="lanes-form" class="lanes" autocomplete="off" novalidate>
-          <section class="panel lane" data-lane="daily" aria-labelledby="lane-daily-title">
-            <div class="panel-head"><div><h2 id="lane-daily-title">08:30 广告日报</h2>
-              <p class="muted">每天 08:30（北京）· 美西最近一个完整日的全公司与各店铺数据</p></div>
+          <section class="panel rule-overview" aria-labelledby="rules-title">
+            <div class="panel-head"><h2 id="rules-title">飞书通知</h2><span class="muted" id="rule-count"></span></div>
+            <table class="rules-table"><thead><tr><th scope="col">通知名称</th><th scope="col">发送时间</th>
+              <th scope="col">接收对象</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
+              <tbody id="rule-rows"><tr><td colspan="5">正在读取通知设置…</td></tr></tbody>
+            </table>
+          </section>
+          <section class="panel lane" data-lane="daily" id="edit-daily" aria-labelledby="lane-daily-title" hidden>
+            <div class="panel-head"><div><h2 id="lane-daily-title">广告日报</h2>
+              <p class="muted">汇总美西最近一个完整日的全公司和各店铺数据，附 Excel。</p></div>
               <label class="switch"><input type="checkbox" name="enabled" role="switch"><span class="switch-track" aria-hidden="true"></span><span class="switch-text">开启</span></label></div>
             <div class="panel-body lane-grid">
               <fieldset class="field-group"><legend>发送给</legend>
@@ -146,17 +156,16 @@
                 <span class="muted prompt-state" data-prompt-state="daily"></span>
                 <button type="button" class="button ghost small" data-reset-prompt="daily">恢复默认</button></div>
                 <textarea id="prompt-daily" name="prompt" rows="8" maxlength="4000" spellcheck="false"></textarea>
-                <p class="hint">统计日期、店铺范围、输出格式（「运营」列放最后）和 @ 运营所需的信息由系统自动附加；这里写希望 DeepSeek 关注和呈现的内容。
-                  SparkX 返回的数据和官方 Skill 的要求优先，这里的任务说明是第二优先级。</p></div>
+                <p class="hint">系统自动附加统计日期、店铺范围和输出格式。仅需填写报告重点。</p></div>
             </div>
             <div class="panel-foot"><span class="preview-state" data-preview-state="daily"></span>
               <button type="button" class="button secondary" data-preview="daily">预览</button>
               <button type="button" class="button secondary" data-test="daily">测试发送</button></div>
           </section>
 
-          <section class="panel lane" data-lane="review" aria-labelledby="lane-review-title">
-            <div class="panel-head"><div><h2 id="lane-review-title">08:30 广告异常复盘</h2>
-              <p class="muted">每天 08:30（北京）· 美西当日已返回的小时数据，对比前 7 日同一时段</p></div>
+          <section class="panel lane" data-lane="review" id="edit-review" aria-labelledby="lane-review-title" hidden>
+            <div class="panel-head"><div><h2 id="lane-review-title">广告异常复盘</h2>
+              <p class="muted">美西当日已返回的小时数据，对比前 7 日同一时段。明细和 Excel 仅私聊发送。</p></div>
               <label class="switch"><input type="checkbox" name="enabled" role="switch"><span class="switch-track" aria-hidden="true"></span><span class="switch-text">开启</span></label></div>
             <div class="panel-body lane-grid">
               <fieldset class="field-group"><legend>发送给</legend>
@@ -178,9 +187,9 @@
               <button type="button" class="button secondary" data-test="review">测试发送</button></div>
           </section>
 
-          <section class="panel lane" data-lane="hourly" aria-labelledby="lane-hourly-title">
+          <section class="panel lane" data-lane="hourly" id="edit-hourly" aria-labelledby="lane-hourly-title" hidden>
             <div class="panel-head"><div><h2 id="lane-hourly-title">每小时实时监控</h2>
-              <p class="muted">发送时段内每小时 · 美西今日截至目前，同一活动同类提醒每天一次</p></div>
+              <p class="muted">每小时第 5 分钟检查美西今日累计数据，同一活动同类提醒每天一次。无新增提醒时保持静默。</p></div>
               <label class="switch"><input type="checkbox" name="enabled" role="switch"><span class="switch-track" aria-hidden="true"></span><span class="switch-text">开启</span></label></div>
             <div class="panel-body lane-grid">
               <fieldset class="field-group"><legend>发送给</legend>
@@ -190,7 +199,8 @@
                 <label class="check"><input type="checkbox" name="to_operators">运营私聊（只含其店铺）</label></fieldset>
               <fieldset class="field-group"><legend>发送时段（北京）</legend>
                 <div class="pair"><input type="number" name="start_hour" min="0" max="23" step="1" aria-label="开始">
-                  <span>点至</span><input type="number" name="end_hour" min="1" max="24" step="1" aria-label="结束"><span>点</span></div></fieldset>
+                  <span>点至</span><input type="number" name="end_hour" min="1" max="24" step="1" aria-label="结束"><span>点</span></div>
+                <p class="hint">到达结束时间即停止发送，排队中的旧消息不补发。</p></fieldset>
               <fieldset class="field-group thresholds"><legend>提醒规则</legend>
                 <label class="field"><span>高花费线（$）</span><input type="number" name="high_spend" min="1" step="1"></label>
                 <label class="field"><span>低花费起算（$）</span><input type="number" name="low_spend" min="0" step="1"></label>
@@ -204,7 +214,7 @@
                 <button type="button" class="button ghost small" data-reset-prompt="hourly">清空</button></div>
                 <textarea id="prompt-hourly" name="prompt" rows="3" maxlength="4000" spellcheck="false"
                           placeholder="例如：建议写得更具体，优先提醒花费最高的活动。"></textarea>
-                <p class="hint">提醒规则由上面的阈值决定；DeepSeek 只返回符合规则、能在 SparkX 结果中找到的活动。</p></div>
+                <p class="hint">只提醒通过 SparkX 当日数据核验且达到阈值的活动。</p></div>
             </div>
             <div class="panel-foot"><span class="preview-state" data-preview-state="hourly"></span>
               <button type="button" class="button secondary" data-preview="hourly">预览</button>

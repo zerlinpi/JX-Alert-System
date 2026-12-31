@@ -82,6 +82,16 @@ def installed(settings):
 KNOWN_TOOLS = READ_TOOLS | WRITE_TOOLS | WRITE_READS
 
 
+def _tool_policy():
+    """The installed catalog depends on JX's allowlists as well as the upstream commit."""
+    return {"read": sorted(READ_TOOLS), "write": sorted(WRITE_TOOLS), "write_reads": sorted(WRITE_READS)}
+
+
+def _current(index, commit):
+    return (index is not None and index.get("catalog_format") == 2 and index.get("commit") == commit
+            and index.get("tool_policy") == _tool_policy())
+
+
 def catalog(manifest):
     """Every well-formed manifest entry with its kind: read (only read tools), write (needs a write tool
     of WRITE_TOOLS) or unsupported (a tool this release never offers; not installed)."""
@@ -199,12 +209,28 @@ def for_agent(settings, *, write=False):
                          if (write if entry.get("write") else entry.get("required") or entry["name"] not in off)})
 
 
+def _missing_tools(entry, offered):
+    if offered is None:
+        return []
+    tools = entry.get("mcp_tools") or []
+    # v1.5 adds independent report lists. Ordinary performance queries still
+    # work with get_ads_perf alone. Do not relax other Skills or dependencies.
+    core = (entry["name"] == "sparkx-query-ads-performance" and entry.get("required")
+            and "get_ads_perf" in tools and "get_ads_perf" in offered)
+    return [tool for tool in tools if tool not in offered and not (core and tool == "get_ads_report")]
+
+
 def usable(index, tool_names):
-    """Only the Skills whose MCP tools are all offered in this session (e.g. market data needs extra scopes)."""
+    """Scope the prompt to this session's tools without modifying the installed catalog."""
     if not index or not tool_names:
         return index
     offered = set(tool_names)
-    return _keep(index, {entry["name"] for entry in index["skills"] if set(entry.get("mcp_tools") or ()) <= offered})
+    available = []
+    for entry in index["skills"]:
+        if not _missing_tools(entry, offered):
+            tools = [tool for tool in entry["mcp_tools"] if tool in offered]
+            available.append({**entry, "mcp_tools": tools})
+    return {**index, "skills": available}
 
 
 def _download(ref, transport):
@@ -312,7 +338,7 @@ def _publish(settings, ref, transport, *, expected_commit=None):
         index = {"version": 1, "catalog_format": 2, "source": REPOSITORY, "ref": ref, "commit": commit, "release": release,
                  "manifest_updated_at": str(manifest.get("updated_at") or "")[:20],
                  "installed_at": datetime.now(timezone.utc).isoformat(), "folder": folder, "skills": chosen,
-                 "catalog": listed}
+                 "catalog": listed, "tool_policy": _tool_policy()}
         try:
             private_file.replace_json(_index_path(settings), index)
         except (OSError, ValueError):
@@ -448,13 +474,13 @@ def sync(settings, *, force=False, transport=None):
                 elapsed = -1
             failed = last.get("state") == "failed"
             if (not force and 0 <= elapsed < (_FAILURE_INTERVAL if failed else _CHECK_INTERVAL)
-                    and (failed or index and index.get("catalog_format") == 2 and index["commit"] == last.get("commit"))):
+                    and (failed or _current(index, last.get("commit")))):
                 return {**last, "state": "recent"}
             record = {"checked_at": checked_at.isoformat(), "commit": (index or {}).get("commit"), "error": None,
                       "last_update": last.get("last_update")}
             try:
                 head = _latest_commit(transport)
-                if index and index.get("commit") == head and index.get("catalog_format") == 2:
+                if _current(index, head):
                     record["state"] = "current"
                 else:
                     updated = _publish(settings, "main", transport, expected_commit=head)
@@ -492,7 +518,7 @@ def _state(entry, installed_names, off, offered, write_on):
         return "write_off", [tool for tool in entry.get("mcp_tools") or () if tool in WRITE_TOOLS]
     if kind == "read" and not entry.get("required") and entry["name"] in off:
         return "off", []
-    missing = [tool for tool in entry["mcp_tools"] if offered is not None and tool not in offered]
+    missing = _missing_tools(entry, offered)
     return ("missing_tools" if missing else "on"), missing
 
 
@@ -549,7 +575,7 @@ def prompt_index(index):
     """The Skill list placed in the agent's system prompt (name, version, description, files)."""
     if not index:
         return ""
-    lines = []
+    lines = ["仅调用本次会话实际提供的工具。官方 Skill 提及但本次未提供的工具及其专属查询不可用。"]
     for entry in index["skills"]:
         files = [name for name in entry.get("files", []) if name != "SKILL.md"]
         shown = "、".join(files[:12]) + ("…" if len(files) > 12 else "")

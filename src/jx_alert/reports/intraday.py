@@ -151,8 +151,7 @@ def periods_observed(summary, dates, *, monitored=None):
 
 
 def campaign_profiles(summary, dates, monitored):
-    """Index campaign identities observed within the review's exact hourly scope."""
-    first, before = dates["previous_window"]
+    """Only report-day observations establish a current campaign, never its baseline."""
     day, cutoff = dates["report_date"], dates["cutoff_hour"]
     found = {}
     calls = zip(summary.get("tools_used") or (), summary.get("requests") or (), summary.get("evidence") or ())
@@ -162,7 +161,7 @@ def campaign_profiles(summary, dates, monitored):
                 or arguments["filters"].get("hour") != {"<": cutoff}):
             continue
         start, end = coverage._day(arguments.get("dateStart")), coverage._day(arguments.get("dateEnd"))
-        if start is None or end is None or not (start == end == day or first <= start <= end <= before):
+        if start != day or end != day:
             continue
         profiles = arguments.get("profileIds")
         requested = {client.pid(pid) for pid in profiles} if isinstance(profiles, list) else set()
@@ -170,6 +169,11 @@ def campaign_profiles(summary, dates, monitored):
             continue
         rows, _ = coverage._result(body)
         for row in rows or ():
+            # Aggregates can omit date/hour. Explicit buckets must agree with the request.
+            if "date" in row and coverage._day(row["date"]) != day:
+                continue
+            if "hour" in row and ((hour := _hour(row["hour"])) is None or hour >= cutoff):
+                continue
             pid, campaign = client.pid(row.get("profileId")), client.pid(row.get("campaignId"))
             if pid not in requested or campaign is None:
                 continue

@@ -17,6 +17,7 @@ from jx_alert.storage.db import init_db
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("jx_alert.scheduler")
+_HOURLY_MINUTE = 5
 _QUIET = {"DISABLED", "WAITING", "ALREADY_COMPLETE", "RETRY_LATER", "DELIVERY_DISABLED", "OUTSIDE_HOURS",
           "NOT_SCHEDULED_TODAY", "NO_RECIPIENT", "NO_FINDINGS", "SPARKX_NOT_CONFIGURED", "DEEPSEEK_NOT_CONFIGURED"}
 
@@ -56,11 +57,14 @@ def morning_job(*, lane=None, now=None):
 
 
 def hourly_job(*, now=None):
-    from jx_alert.reports.lanes import run_hourly
+    from jx_alert.reports.lanes import BEIJING, run_hourly
     from jx_alert.storage.db import SessionLocal, engine
     from jx_alert.storage.job_lock import JobAlreadyRunning, database_job_lock
 
     clock = now or datetime.now(timezone.utc)
+    # A late callback from the previous hour must not claim the new slot before :05.
+    if clock.astimezone(BEIJING).minute < _HOURLY_MINUTE:
+        return
     try:
         with database_job_lock(engine, "jx_hourly"), SessionLocal() as db:
             result = run_hourly(db, load_runtime_settings(), now=clock)
@@ -118,10 +122,10 @@ def main():
                           misfire_grace_time=1800, **options)
         scheduler.add_job(morning_job, IntervalTrigger(minutes=5), id=f"{job_id}_recovery",
                           misfire_grace_time=120, **options)
-    scheduler.add_job(hourly_job, CronTrigger(minute=5, timezone=beijing), id="hourly", executor="sparkx",
-                      max_instances=1, coalesce=True, misfire_grace_time=1200)
-    scheduler.add_job(hourly_job, IntervalTrigger(minutes=10), id="hourly_recovery", executor="sparkx",
-                      max_instances=1, coalesce=True, misfire_grace_time=120)
+    scheduler.add_job(hourly_job, CronTrigger(minute=_HOURLY_MINUTE, timezone=beijing), id="hourly",
+                      executor="sparkx", max_instances=1, coalesce=True, misfire_grace_time=1200)
+    scheduler.add_job(hourly_job, CronTrigger(minute="15-55/10", timezone=beijing), id="hourly_recovery",
+                      executor="sparkx", max_instances=1, coalesce=True, misfire_grace_time=120)
     scheduler.add_job(outbox_job, IntervalTrigger(seconds=10), id="feishu_outbox", max_instances=1, coalesce=True,
                       misfire_grace_time=30)
     scheduler.add_job(skills_job, IntervalTrigger(hours=1), id="official_skills", next_run_time=datetime.now(timezone.utc),

@@ -161,6 +161,7 @@ def test_campaign_owner_evidence_requires_hourly_date_filter_and_requested_profi
         {"profileId": 101, "campaignId": 9500, "campaignName": "范围外活动"}]}})
     summary = _summary(
         (args, body),
+        ({**args, "dateStart": "2026-11-26", "dateEnd": "2026-12-02"}, incorrect),
         ({**args, "timeGranularity": "daily"}, incorrect),
         ({**args, "filters": {"hour": {"<": 15}}}, incorrect),
         ({**args, "dateStart": "2026-11-24", "dateEnd": "2026-11-24"}, incorrect),
@@ -171,3 +172,16 @@ def test_campaign_owner_evidence_requires_hourly_date_filter_and_requested_profi
         ("name", "品牌广告"): {"101"},
         ("pair", "9001:品牌广告"): {"101"},
     }
+
+
+def test_review_index_rejects_response_buckets_outside_the_report_day_and_cutoff():
+    dates = intraday.review_dates(datetime(2026, 12, 4, 0, 30, tzinfo=timezone.utc))
+    dates["cutoff_hour"] = 14
+    args, _ = _evidence("2026-12-03", "2026-12-03", [], profileIds=[101])
+    rows = [{"profileId": 101, "campaignId": campaign, "date": day, "hour": hour}
+            for campaign, day, hour in [(1, "20261203", "13"), (2, "2026-12-02", 13),
+                                        (3, "2026-12-03", 14), (4, "2026-12-03", -1),
+                                        (5, None, 0), (6, "2026-12-03", None)]]
+    summary = _summary((args, json.dumps({"data": {"rows": rows}})))
+
+    assert intraday.campaign_profiles(summary, dates, {"101"}) == {("id", "1"): {"101"}}
