@@ -377,6 +377,8 @@
     }
 
     function openOverlay(id, focus) {
+      // The user can open quick search while a preview or member list is loading.
+      if (menu.open) menu.close();
       const overlay = $(id);
       overlay.hidden = false;
       syncScrollLock();
@@ -1290,8 +1292,99 @@
     const loaders = { overview: loadOverview, stores: loadStores, notifications: loadNotifications, sparkx: loadSparkx,
                       deepseek: loadDeepseek, deliveries: loadDeliveries };
 
+    const sidebar = $("sidebar"), fold = $("fold-nav"), menu = $("menu-dialog"), query = $("menu-query");
+    const shortcuts = { overview: "首页 计划 调度", stores: "运营 负责人 映射 站点",
+      notifications: "飞书 时间 日报 复盘 监控 预览 接收人 群聊", deliveries: "飞书 记录 送达 下载 Excel 存档",
+      sparkx: "技能 Skills Token 工具 广告写入", deepseek: "模型 密钥 私聊 问答 飞书" };
+    const pages = [...sidebar.querySelectorAll("[data-view]")];
+    const results = $("menu-results");
+
+    function setFolded(folded) {
+      doc.body.classList.toggle("folded", folded);
+      fold.setAttribute("aria-expanded", String(!folded));
+      fold.title = folded ? "展开侧栏" : "收起侧栏";
+      fold.setAttribute("aria-label", fold.title);
+    }
+    setFolded(Boolean(win.history.state?.jxFolded));
+    fold.addEventListener("click", () => {
+      const folded = !doc.body.classList.contains("folded");
+      setFolded(folded);
+      win.history.replaceState({ ...win.history.state, jxFolded: folded }, "");
+    });
+
+    function menuGroup(page) {
+      let node = page.previousElementSibling;
+      while (node && !node.classList.contains("nav-group")) node = node.previousElementSibling;
+      return node?.textContent || "";
+    }
+
+    function findPages() {
+      const words = query.value.toLowerCase().trim().split(/\s+/);
+      const items = pages.filter(page => {
+        const ref = [page.title, menuGroup(page), shortcuts[page.dataset.view]].join(" ").toLowerCase();
+        return words.every(word => ref.includes(word));
+      }).map(page => {
+        const item = page.cloneNode(true);
+        item.removeAttribute("data-view");
+        item.addEventListener("click", () => {
+          menu.close();
+          if (page.dataset.view !== state.view) show(page.dataset.view);
+          $("page-title").focus({ preventScroll: true });
+        });
+        return item;
+      });
+      results.replaceChildren(...items);
+      $("menu-empty").hidden = items.length !== 0;
+    }
+
+    function openMenu(drawer) {
+      if (menu.open || doc.querySelector(".overlay:not([hidden])")) return;
+      menu.classList.toggle("as-drawer", drawer);
+      query.value = "";
+      findPages();
+      menu.showModal();
+      if (drawer) results.querySelector('[aria-current="page"]')?.focus();
+      else query.focus();
+    }
+    $("menu-search").addEventListener("click", () => openMenu(false));
+    $("mobile-menu").addEventListener("click", () => openMenu(true));
+    $("menu-close").addEventListener("click", () => menu.close());
+    menu.addEventListener("click", event => {
+      if (event.target !== menu) return;
+      const r = menu.getBoundingClientRect();
+      if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) menu.close();
+    });
+    query.addEventListener("input", findPages);
+    menu.addEventListener("keydown", event => {
+      if (event.isComposing) return;
+      if (event.key === "Enter" && event.target === query) {
+        event.preventDefault();
+        results.firstElementChild?.click();
+      } else if (["ArrowDown", "ArrowUp"].includes(event.key)) {
+        event.preventDefault();
+        const items = [query, ...results.children];
+        const delta = event.key === "ArrowDown" ? 1 : -1;
+        items[(items.indexOf(doc.activeElement) + delta + items.length) % items.length].focus();
+      }
+    });
+    doc.addEventListener("keydown", event => {
+      if (event.isComposing || event.altKey || !(event.ctrlKey || event.metaKey)
+          || event.key.toLowerCase() !== "k" || doc.querySelector(".overlay:not([hidden])")) return;
+      event.preventDefault();
+      if (menu.open) query.focus();
+      else openMenu(false);
+    });
+    const fullscreen = $("full-screen");
+    fullscreen.hidden = !doc.fullscreenEnabled;
+    fullscreen.addEventListener("click", () => guarded(() =>
+      doc.fullscreenElement ? doc.exitFullscreen() : doc.documentElement.requestFullscreen()));
+    doc.addEventListener("fullscreenchange", () => {
+      fullscreen.title = doc.fullscreenElement ? "退出全屏" : "全屏";
+      fullscreen.setAttribute("aria-label", fullscreen.title);
+    });
+
     function show(view) {
-      if (!loaders[view]) return;
+      if (!Object.hasOwn(loaders, view)) return;
       if (state.view !== view) scrollToTop();  // a new page starts at its top, not at the old scroll position
       state.view = view;
       win.history.replaceState({ ...win.history.state, jxView: view }, "");
@@ -1304,6 +1397,9 @@
         if (!panel.hidden) active = panel;
       }
       $("page-title").textContent = active.dataset.title || "";
+      $("current-view").textContent = active.dataset.title;
+      $("nav-group").textContent = menuGroup(pages.find(page => page.dataset.view === view));
+      doc.title = active.dataset.title + " · JX 广告监控台";
       $("page-subtitle").textContent = active.dataset.subtitle || "";
       for (const button of doc.querySelectorAll("#page-actions [data-for]")) button.hidden = button.dataset.for !== view;
       notice("global-status", "");

@@ -192,6 +192,31 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
   window.JXConsole.start(doc, window);
   await tick();
   const checks = [];
+  const menu = $("menu-dialog"), query = $("menu-query"), results = $("menu-results");
+  // jsdom does not implement the native modal methods.
+  menu.showModal ??= () => { menu.open = true; };
+  menu.close ??= () => { menu.open = false; };
+  const key = (target, key, init) => target.dispatchEvent(new window.KeyboardEvent("keydown",
+    { bubbles: true, cancelable: true, key, ...init }));
+  const currentRequests = requests.length;
+  click($("fold-nav"));
+  checks.push(["fold sidebar without reloading page", doc.body.classList.contains("folded")
+    && $("fold-nav").getAttribute("aria-expanded") === "false" && window.history.state.jxFolded
+    && window.history.state.jxView === "overview" && requests.length === currentRequests]);
+  key(doc, "k", { ctrlKey: true });
+  checks.push(["search palette opens on current page", menu.open && doc.activeElement === query
+    && results.children.length === 6 && results.querySelector('[aria-current="page"]').title === "概览"
+    && doc.querySelectorAll("[data-view]").length === 6]);
+  query.value = "不存在的页面"; input(query);
+  key(query, "Enter");
+  checks.push(["no results does not change view", menu.open && !$("menu-empty").hidden && !results.children.length]);
+  query.value = "技能"; input(query);
+  key(query, "ArrowDown");
+  checks.push(["search by feature and keyboard focus", results.children.length === 1 && doc.activeElement.title === "SparkX MCP"]);
+  key(doc.activeElement, "ArrowUp");
+  checks.push(["arrow up returns to search", doc.activeElement === query]);
+  click($("menu-close"));
+  checks.push(["local menu search requests nothing", !menu.open && requests.length === currentRequests]);
   checks.push(["overview title and actions", $("page-title").textContent === "概览"
     && !doc.querySelector('#page-actions [data-for="overview"]').hidden && doc.querySelector('#page-actions [data-for="stores"]').hidden]);
   checks.push(["setup checklist shows the missing steps", !$("setup-panel").hidden && $("setup-steps").children.length === 6
@@ -222,6 +247,9 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
   await tick();
   checks.push(["stores page", !doc.querySelector('[data-panel="stores"]').hidden && $("page-title").textContent === "店铺与运营"
     && $("store-rows").children.length === 4 && $("store-rows").textContent.includes("未映射运营")]);
+  checks.push(["selected group and page update while collapsed", $("nav-group").textContent === "运营管理"
+    && $("current-view").textContent === "店铺与运营" && window.history.state.jxFolded]);
+  click($("fold-nav"));
   checks.push(["store filter counts", doc.querySelector('[data-count="unmapped"]').textContent === "1"
     && doc.querySelector('[data-count="paused"]').textContent === "1"]);
   checks.push(["site options", [...$("store-site").options].map((option) => option.textContent).join("|") === "全部站点（4）|美国（3）|加拿大（1）"]);
@@ -239,8 +267,17 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
   boxes[0].checked = true; change(boxes[0]);
   boxes[1].checked = true; change(boxes[1]);
   checks.push(["bulk bar", !$("bulk-bar").hidden && $("bulk-count").textContent === "已选 2 家店铺"]);
+  let releaseMembers;
+  const originalMembers = responses["GET /console/api/members"];
+  responses["GET /console/api/members"] = () => new Promise(resolve => { releaseMembers = () => resolve(originalMembers()); });
   click($("bulk-assign"));
   await tick();
+  key(doc, "k", { ctrlKey: true });
+  checks.push(["search is usable while fetching members", menu.open && $("member-dialog").hidden]);
+  releaseMembers();
+  await tick();
+  responses["GET /console/api/members"] = originalMembers;
+  checks.push(["member dialog takes focus without a second modal", !menu.open && doc.activeElement === $("member-search")]);
   checks.push(["member dialog for two stores", !$("member-dialog").hidden && $("member-dialog-subtitle").textContent === "批量设置 2 家店铺"
     && $("member-list").querySelectorAll('input[type="checkbox"]').length === 2 && locked()]);
   const op2 = $("member-list").querySelectorAll("input")[1];
@@ -300,6 +337,19 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
   const weekly = doc.querySelector('#lanes-form [data-lane="review"] input[name="weekly"]');
   weekly.checked = true; change(weekly);
   checks.push(["unsaved changes appear", !$("lanes-savebar").hidden && $("rule-review").textContent.includes("每周一")]);
+  const beforeNavigation = requests.filter(req => req.key.startsWith("POST ")).length;
+  click($("mobile-menu"));
+  checks.push(["mobile navigation highlights the active page", menu.open && menu.classList.contains("as-drawer")
+    && doc.activeElement.title === "通知与报告" && !query.value]);
+  query.value = "概览"; input(query); key(query, "Enter");
+  await tick();
+  checks.push(["Enter goes to selected page and closes drawer", !menu.open && window.history.state.jxView === "overview"]);
+  click($("menu-search"));
+  query.value = "飞书 复盘"; input(query); key(query, "Enter");
+  await tick();
+  checks.push(["navigating back preserves unsaved report settings without submitting",
+    window.history.state.jxView === "notifications" && !$("lanes-savebar").hidden && weekly.checked
+    && !$("edit-review").hidden && requests.filter(req => req.key.startsWith("POST ")).length === beforeNavigation]);
   click($("lanes-revert"));
   checks.push(["revert restores the saved form", $("lanes-savebar").hidden && !weekly.checked]);
   const reviewPrompt = doc.querySelector('#lanes-form [data-lane="review"] textarea[name="prompt"]');
@@ -353,6 +403,8 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
   const started = last("POST /console/api/reports/preview");
   checks.push(["daily preview leaves the unfinished hourly rule alone", started && clicks.value === "" && !$("lanes-savebar").hidden
     && !$("edit-daily").hidden && $("edit-hourly").hidden]);
+  key(doc, "k", { ctrlKey: true });
+  checks.push(["search cannot interrupt report preview", !menu.open]);
   checks.push(["preview runs in the background with the draft", started && started.body.lane === "daily" && started.body.draft.prompt === ""
     && !started.body.fresh && !$("preview-drawer").hidden && locked()]);
   checks.push(["progress counts from the server start time", !$("preview-progress").hidden
