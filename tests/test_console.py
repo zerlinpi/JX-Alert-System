@@ -91,11 +91,15 @@ def test_overview_and_csrf_protected_writes(console, settings):
     assert "高花费零出单" in reports["default_prompts"]["review"] and reports["max_prompt"] == 4000
     lanes["hourly"]["mention_operators"] = False
     lanes["daily"]["prompt"] = "重点看 TACOS"
+    assert overview["lanes"]["review"]["weekly"] == lanes["review"]["weekly"]
+    lanes["review"]["weekly"] = not lanes["review"]["weekly"]
     assert console.post("/console/api/reports", json={"revision": reports["revision"], "lanes": lanes},
                         headers={"origin": ORIGIN}).status_code == 403
     saved = console.post("/console/api/reports", json={"revision": reports["revision"], "lanes": lanes}, headers=headers)
     assert saved.status_code == 200 and saved.json()["lanes"]["hourly"]["mention_operators"] is False
     assert saved.json()["lanes"]["daily"]["prompt"] == "重点看 TACOS"
+    updated = console.get("/console/api/overview").json()["lanes"]["review"]
+    assert updated["weekly"] == lanes["review"]["weekly"] and "prompt" not in updated
     lanes["daily"]["unknown_switch"] = True
     rejected = console.post("/console/api/reports", json={"revision": saved.json()["revision"], "lanes": lanes},
                             headers=headers)

@@ -90,7 +90,7 @@ const responses = {
     lanes: { daily: { enabled: true, last: { status: "SUCCEEDED", at: "2026-11-24T00:31:00Z", queued: 2,
                report_date: "2026-11-22", delivery: { total: 2, delivered: 1, rejected: 1 },
                sparkx_calls: 6, tokens: 183000, model: "deepseek-flash" } },
-             review: { enabled: true, last: { status: "SUCCEEDED", at: "2026-12-04T00:30:00Z",
+             review: { enabled: true, weekly: true, last: { status: "SUCCEEDED", at: "2026-12-04T00:30:00Z",
                report_date: "2026-12-03", cutoff_hour: 14, hours_checked_at: "2026-12-04T01:07:03Z" } },
              hourly: { enabled: false, start_hour: 9, end_hour: 24, last: { status: "SUCCEEDED", findings: 3,
                elapsed_seconds: 80, reason: "PARTIAL_ROUTING", message: "1 项未入队，请核对接收人及店铺映射。",
@@ -204,6 +204,11 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
     && $("lane-rows").rows[0].cells[5].textContent === "送达 1/2 条 · 飞书拒绝 1 条"
     && $("lane-rows").rows[0].cells[5].querySelector(".badge.bad") !== null]);
   checks.push(["recent rows", $("recent-rows").textContent.includes("已送达")]);
+  checks.push(["overview reflects configured schedules and keeps details available",
+    $("lane-rows").rows[1].cells[1].textContent === "每周一 08:30"
+    && $("lane-rows").rows[2].cells[1].textContent.includes("09:00–24:00")
+    && $("lane-rows").querySelector("details summary").textContent === "已生成"
+    && !$("status-cards").textContent.includes("已连接")]);
   checks.push(["overview distinguishes Pacific cutoff and Beijing source check",
     $("lane-rows").rows[1].cells[4].textContent.includes("美西报表日 2026-12-03 14:00 前")
     && $("lane-rows").rows[1].cells[4].textContent.includes("小时数据核验（北京）12/04 09:07")
@@ -265,10 +270,17 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
     && doc.querySelector('[data-prompt-state="daily"]').textContent === "使用默认说明"]);
   checks.push(["no unsaved changes yet", $("lanes-savebar").hidden]);
   const settingsTab = name => doc.querySelector('[data-settings="' + name + '"]');
-  const editRule = lane => $("rule-" + lane).querySelector("button");
+  const editRule = lane => $("rule-" + lane).querySelector("button[aria-controls]");
   checks.push(["rule summary shows real schedules and missing lead", $("rule-rows").rows.length === 3
     && $("rule-hourly").textContent.includes("09:00–24:00") && $("rule-review").textContent.includes("广告负责人未设置")
     && !$("edit-daily").hidden && $("edit-review").hidden && $("edit-hourly").hidden]);
+  checks.push(["task instructions collapse without losing prompt", !dailyPrompt.closest("details").open]);
+  const missingLead = $("rule-review").querySelector(".unassigned");
+  checks.push(["only missing recipient is highlighted", missingLead.textContent === "广告负责人未设置"]);
+  click(missingLead);
+  checks.push(["recipient shortcut focuses the required control without opening the picker",
+    !$("recipient-settings").hidden && doc.activeElement.dataset.lead === "ad" && $("member-dialog").hidden]);
+  click(settingsTab("rules"));
   click(editRule("hourly"));
   const groupChoice = $("edit-hourly").querySelector('input[name="to_group"]');
   const mentionChoice = $("edit-hourly").querySelector('input[name="mention_operators"]');
@@ -293,12 +305,33 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
   const reviewPrompt = doc.querySelector('#lanes-form [data-lane="review"] textarea[name="prompt"]');
   reviewPrompt.value = "多看 ACOS 恶化"; input(reviewPrompt);
   checks.push(["custom prompt state", doc.querySelector('[data-prompt-state="review"]').textContent === "已自定义"]);
-  $("lanes-form").dispatchEvent(new window.Event("submit", { cancelable: true }));
+  const submitRules = () => $("lanes-form").dispatchEvent(new window.Event("submit", { cancelable: true }));
+  const saveReports = responses["POST /console/api/reports"];
+  let releaseSave;
+  responses["POST /console/api/reports"] = body => new Promise(resolve => { releaseSave = () => resolve(saveReports(body)); });
+  submitRules();
   await tick();
   const saved = last("POST /console/api/reports");
   checks.push(["lanes saved with prompts", saved && saved.body.lanes.daily.prompt === "" && saved.body.lanes.review.prompt === "多看 ACOS 恶化"
     && saved.body.lanes.hourly.min_clicks === 15 && saved.body.lanes.review.mention_operators === true
     && saved.body.lanes.daily.mention_operators === true && !("ai" in saved.body.lanes.daily)]);
+  reviewPrompt.value = "对比上周 ACOS"; input(reviewPrompt);
+  click(editRule("hourly"));
+  const clicks = $("edit-hourly").querySelector('[name="min_clicks"]');
+  clicks.value = "18"; input(clicks);
+  submitRules();
+  checks.push(["only one save while pending", $("save-lanes").disabled && count("POST /console/api/reports") === 1]);
+  releaseSave();
+  responses["POST /console/api/reports"] = saveReports;
+  await tick();
+  checks.push(["a delayed save keeps subsequent edits in both rules", !$("lanes-savebar").hidden && !$("save-lanes").disabled
+    && reviewPrompt.value === "对比上周 ACOS" && clicks.value === "18" && !$("edit-hourly").hidden
+    && $("rule-review").textContent.includes("未保存") && $("rule-hourly").textContent.includes("未保存")]);
+  submitRules();
+  await tick();
+  const resaved = last("POST /console/api/reports").body;
+  checks.push(["saving newer edits uses the latest revision", resaved.revision === "3".repeat(64)
+    && resaved.lanes.review.prompt === "对比上周 ACOS" && resaved.lanes.hourly.min_clicks === 18]);
   checks.push(["saved form is clean", $("lanes-savebar").hidden]);
   checks.push(["mention switches on every lane", doc.querySelectorAll('#lanes-form input[name="mention_operators"]').length === 3]);
   const reviewRoutes = doc.querySelector('[data-lane="review"] fieldset');
@@ -306,10 +339,20 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
     && reviewRoutes.textContent.includes("广告负责人（私聊，完整复盘）")
     && reviewRoutes.querySelector('[name="to_operators"]').checked]);
 
+  clicks.value = ""; input(clicks);
+  click(editRule("daily"));
+  submitRules();
+  checks.push(["save reveals and focuses an invalid field in a collapsed rule", !$("edit-hourly").hidden && $("edit-daily").hidden
+    && doc.activeElement === clicks && count("POST /console/api/reports") === 2 && reviewPrompt.value === "对比上周 ACOS"]);
+  click(doc.querySelector('[data-preview="hourly"]'));
+  checks.push(["an invalid hourly rule cannot be previewed", !count("POST /console/api/reports/preview") && doc.activeElement === clicks]);
+  click(editRule("daily"));
   // Preview: runs in the background, survives closing the drawer, and is not generated twice.
   click(doc.querySelector('[data-preview="daily"]'));
   await tick();
   const started = last("POST /console/api/reports/preview");
+  checks.push(["daily preview leaves the unfinished hourly rule alone", started && clicks.value === "" && !$("lanes-savebar").hidden
+    && !$("edit-daily").hidden && $("edit-hourly").hidden]);
   checks.push(["preview runs in the background with the draft", started && started.body.lane === "daily" && started.body.draft.prompt === ""
     && !started.body.fresh && !$("preview-drawer").hidden && locked()]);
   checks.push(["progress counts from the server start time", !$("preview-progress").hidden
@@ -317,6 +360,9 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
   doc.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" }));
   checks.push(["closing while running keeps the job", $("preview-drawer").hidden && !locked()
     && doc.querySelector('[data-preview-state="daily"]').textContent.startsWith("预览生成中")]);
+  click($("lanes-revert"));
+  checks.push(["revert returns to the newest saved values", clicks.value === "18" && reviewPrompt.value === "对比上周 ACOS"
+    && $("lanes-savebar").hidden]);
   hold = false;
   await tick(120);
   checks.push(["the lane shows the finished preview", doc.querySelector('[data-preview-state="daily"]').textContent.startsWith("已生成预览")
@@ -406,6 +452,7 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
     count("POST /console/api/skills/sync") === 1 && Object.keys(last("POST /console/api/skills/sync").body).length === 0
     && $("skills-actions").disabled && $("skills-choices").disabled && $("skills-progress").textContent.includes("正在同步")
     && window.history.state.jxView === "sparkx"]);
+  checks.push(["connection is visible during slow Skills sync", $("sparkx-badge").textContent === "已配置"]);
   releaseSync();
   await tick();
   checks.push(["sparkx facts", $("sparkx-facts").textContent.includes("已保存（管理台）") && $("sparkx-badge").textContent === "已配置"]);
@@ -414,6 +461,19 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
     && $("skills-facts").querySelector("details summary").textContent === "新增 1 个" && $("skills-facts").textContent.includes("新增：sparkx-new-read")
     && $("tool-chips").children.length === 2]);
   const skillBox = (name) => $("skills-rows").querySelector(`input[data-skill="${name}"]`);
+  $("skill-search").value = "GET_ADS_PERF";
+  $("skill-search").dispatchEvent(new window.Event("input"));
+  checks.push(["shared tool matches all three related skills", $("skill-count").textContent === "显示 3 / 6 个"]);
+  $("skill-search").value = "ADS:READ";
+  $("skill-search").dispatchEvent(new window.Event("input"));
+  checks.push(["skill search includes scopes and keeps filtered choices", !skillBox("sparkx-new-read").closest("tr").hidden
+    && skillBox("sparkx-weekly-ads-report").closest("tr").hidden && skillBox("sparkx-weekly-ads-report").checked]);
+  $("skill-filter").value = "write"; change($("skill-filter"));
+  checks.push(["skill filters combine without modifying choices", $("skill-count").textContent === "没有匹配的技能"
+    && count("POST /console/api/skills/choices") === 0]);
+  click($("skill-clear"));
+  checks.push(["clear restores catalog", $("skill-count").textContent === "显示 6 / 6 个"
+    && !skillBox("sparkx-weekly-ads-report").closest("tr").hidden]);
   const newDetails = skillBox("sparkx-new-read").closest("tr").querySelector("details");
   checks.push(["new entries include parsed metadata", !newDetails.open && newDetails.querySelector("summary").textContent === "1 个工具 · 1 项权限 · 3 份参考资料"
     && newDetails.textContent.includes("ads:read") && newDetails.textContent.includes("get_ads_perf")]);
@@ -521,10 +581,40 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
   await tick();
   checks.push(["deepseek test", $("deepseek-status").textContent === "尚未配置密钥。"]);
 
+  const originalDelivery = responses["GET /console/api/deliveries"]().rows[0];
+  const deliveryRows = [originalDelivery,
+    { ...originalDelivery, lane: "异常复盘", recipient: "高爽", title: "Campx 广告分析", error: null, status: "PREPARING" },
+    { ...originalDelivery, lane: "实时监控", recipient: "通知群", title: "高花费提醒", error: null, status: "SUBMITTING" }];
+  responses["GET /console/api/deliveries"] = () => ({ rows: deliveryRows });
   click(doc.querySelector('[data-view="deliveries"]'));
   await tick();
   checks.push(["deliveries", $("delivery-rows").textContent.includes("可能已提交（不自动重发）") && $("delivery-rows").textContent.includes("（测试）")
     && !doc.querySelector('#page-actions [data-for="deliveries"]').hidden]);
+  const originalDownload = $("archive-rows").querySelector("a");
+  const deliverySearch = $("delivery-search"), deliveryStatus = $("delivery-status"), shownCount = $("delivery-count");
+  const deliveryCalls = count("GET /console/api/deliveries");
+  checks.push(["delivery counts and distinct visible statuses", shownCount.textContent === "显示 3 / 3 条"
+    && deliveryStatus.options.length === 3 && $("delivery-clear").disabled]);
+  for (const term of ["高爽", " campX ", "复盘"]) {
+    deliverySearch.value = term; input(deliverySearch);
+    checks.push(["filter deliveries by " + term, shownCount.textContent === "显示 1 / 3 条"
+      && $("delivery-rows").rows.length === 1 && $("delivery-rows").textContent.includes("Campx")]);
+  }
+  deliveryStatus.value = "发送中"; change(deliveryStatus);
+  deliverySearch.value = ""; input(deliverySearch);
+  checks.push(["one status matches both sending stages", shownCount.textContent === "显示 2 / 3 条"
+    && !$("delivery-rows").textContent.includes("可能已提交")]);
+  deliverySearch.value = "日报"; input(deliverySearch);
+  checks.push(["combined filters show an empty result locally and leave archive links alone", shownCount.textContent === "显示 0 / 3 条"
+    && $("delivery-rows").textContent.includes("没有符合筛选条件") && $("archive-rows").querySelector("a") === originalDownload
+    && count("GET /console/api/deliveries") === deliveryCalls]);
+  click(doc.querySelector('[data-refresh="deliveries"]'));
+  await tick();
+  checks.push(["refresh retains both filters", deliveryStatus.value === "发送中" && deliverySearch.value === "日报"
+    && shownCount.textContent === "显示 0 / 3 条"]);
+  click($("delivery-clear"));
+  checks.push(["clear restores all deliveries and returns to search", !deliveryStatus.value && !deliverySearch.value
+    && doc.activeElement === deliverySearch && $("delivery-rows").rows.length === 3 && shownCount.textContent === "显示 3 / 3 条"]);
   const download = $("archive-rows").querySelector("a");
   checks.push(["excel archive lists downloadable files", $("archive-rows").textContent.includes("广告日报_2026-11-24.xlsx")
     && $("archive-rows").textContent.includes("12.3 KB") && $("archive-rows").textContent.includes("08:30 日报") && download

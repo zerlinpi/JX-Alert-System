@@ -470,7 +470,8 @@ class OwnerConsole:
                            "bot_enabled": settings.feishu_bot_enabled, "scheduler_enabled": settings.scheduler_enabled},
                 "lanes": {lane: {"enabled": (config.get(lane) or {}).get("enabled", False), "last": runs.get(lane),
                                  **({"start_hour": config["hourly"]["start_hour"], "end_hour": config["hourly"]["end_hour"]}
-                                    if lane == "hourly" and "hourly" in config else {})}
+                                    if lane == "hourly" and "hourly" in config else {}),
+                                 **({"weekly": bool((config.get(lane) or {}).get("weekly"))} if lane == "review" else {})}
                           for lane in lanes.LANES},
                 "stores": {"authorized": len(roster), "monitored": len(monitored),
                            "mapped": sum(bool(directory_module.operators(directory, key)) for key in monitored),

@@ -17,17 +17,40 @@
     <button type="button" id="logout" class="nav-logout">退出登录</button>
   </header>
   <aside class="sidebar" aria-label="导航">
+    <!-- Heroicons 2.2.0, outline icons
+MIT License
+
+Copyright (c) Tailwind Labs, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+    -->
     <nav class="nav" aria-label="工作区">
       <p class="nav-group">工作台</p>
-      <button type="button" data-view="overview" aria-current="page"><span class="nav-icon" aria-hidden="true">◎</span>概览</button>
+      <button type="button" data-view="overview" aria-current="page"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3.75 6A2.25 2.25 0 0 1 6 3.75h2.25A2.25 2.25 0 0 1 10.5 6v2.25a2.25 2.25 0 0 1-2.25 2.25H6a2.25 2.25 0 0 1-2.25-2.25V6ZM3.75 15.75A2.25 2.25 0 0 1 6 13.5h2.25a2.25 2.25 0 0 1 2.25 2.25V18a2.25 2.25 0 0 1-2.25 2.25H6A2.25 2.25 0 0 1 3.75 18v-2.25ZM13.5 6a2.25 2.25 0 0 1 2.25-2.25H18A2.25 2.25 0 0 1 20.25 6v2.25A2.25 2.25 0 0 1 18 10.5h-2.25a2.25 2.25 0 0 1-2.25-2.25V6ZM13.5 15.75a2.25 2.25 0 0 1 2.25-2.25H18a2.25 2.25 0 0 1 2.25 2.25V18A2.25 2.25 0 0 1 18 20.25h-2.25A2.25 2.25 0 0 1 13.5 18v-2.25Z"/></svg>概览</button>
       <p class="nav-group">运营</p>
-      <button type="button" data-view="stores"><span class="nav-icon" aria-hidden="true">▦</span>店铺与运营</button>
-      <button type="button" data-view="notifications"><span class="nav-icon" aria-hidden="true">✉</span>通知与报告</button>
+      <button type="button" data-view="stores"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M13.5 21v-7.5a.75.75 0 0 1 .75-.75h3a.75.75 0 0 1 .75.75V21m-4.5 0H2.36m11.14 0H18m0 0h3.64m-1.39 0V9.349M3.75 21V9.349m0 0a3.001 3.001 0 0 0 3.75-.615A2.993 2.993 0 0 0 9.75 9.75c.896 0 1.7-.393 2.25-1.016a2.993 2.993 0 0 0 2.25 1.016c.896 0 1.7-.393 2.25-1.015a3.001 3.001 0 0 0 3.75.614m-16.5 0a3.004 3.004 0 0 1-.621-4.72l1.189-1.19A1.5 1.5 0 0 1 5.378 3h13.243a1.5 1.5 0 0 1 1.06.44l1.19 1.189a3 3 0 0 1-.621 4.72M6.75 18h3.75a.75.75 0 0 0 .75-.75V13.5a.75.75 0 0 0-.75-.75H6.75a.75.75 0 0 0-.75.75v3.75c0 .414.336.75.75.75Z"/></svg>店铺与运营</button>
+      <button type="button" data-view="notifications"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M14.857 17.082a23.848 23.848 0 0 0 5.454-1.31A8.967 8.967 0 0 1 18 9.75V9A6 6 0 0 0 6 9v.75a8.967 8.967 0 0 1-2.312 6.022c1.733.64 3.56 1.085 5.455 1.31m5.714 0a24.255 24.255 0 0 1-5.714 0m5.714 0a3 3 0 1 1-5.714 0"/></svg>通知与报告</button>
       <p class="nav-group">连接</p>
-      <button type="button" data-view="sparkx"><span class="nav-icon" aria-hidden="true">⇄</span>SparkX MCP</button>
-      <button type="button" data-view="deepseek"><span class="nav-icon" aria-hidden="true">✦</span>DeepSeek 与机器人</button>
+      <button type="button" data-view="sparkx"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 0v3.75m-16.5-3.75v3.75m16.5 0v3.75C20.25 16.153 16.556 18 12 18s-8.25-1.847-8.25-4.125v-3.75m16.5 0c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125"/></svg>SparkX MCP</button>
+      <button type="button" data-view="deepseek"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M20.25 8.511c.884.284 1.5 1.128 1.5 2.097v4.286c0 1.136-.847 2.1-1.98 2.193-.34.027-.68.052-1.02.072v3.091l-3-3c-1.354 0-2.694-.055-4.02-.163a2.115 2.115 0 0 1-.825-.242m9.345-8.334a2.126 2.126 0 0 0-.476-.095 48.64 48.64 0 0 0-8.048 0c-1.131.094-1.976 1.057-1.976 2.192v4.286c0 .837.46 1.58 1.155 1.951m9.345-8.334V6.637c0-1.621-1.152-3.026-2.76-3.235A48.455 48.455 0 0 0 11.25 3c-2.115 0-4.198.137-6.24.402-1.608.209-2.76 1.614-2.76 3.235v6.226c0 1.621 1.152 3.026 2.76 3.235.577.075 1.157.14 1.74.194V21l4.155-4.155"/></svg>DeepSeek<span class="nav-extra">与机器人</span></button>
       <p class="nav-group">记录</p>
-      <button type="button" data-view="deliveries"><span class="nav-icon" aria-hidden="true">☰</span>发送记录</button>
+      <button type="button" data-view="deliveries"><svg class="nav-icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 6v6h4.5m4.5 0a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z"/></svg>发送记录</button>
     </nav>
   </aside>
 
@@ -45,32 +68,31 @@
       <div id="global-status" class="notice" role="status" hidden></div>
 
       <!-- ============================================================ 概览 -->
-      <section data-panel="overview" data-title="概览" data-subtitle="三条通知由 DeepSeek 调用 SparkX MCP（只读）生成，飞书自建应用发送。">
-        <section class="panel setup" id="setup-panel" hidden aria-labelledby="setup-title">
-          <div class="panel-head"><div><h2 id="setup-title">开始使用</h2>
-            <p class="muted">按顺序完成下面几步，通知就会按计划发出。</p></div>
-            <span class="badge" id="setup-progress"></span></div>
+      <section data-panel="overview" data-title="概览" data-subtitle="查看通知计划、生成结果和飞书送达情况。">
+        <details class="panel setup" id="setup-panel" hidden>
+          <summary><strong>配置清单</strong><span class="badge" id="setup-progress"></span>
+            <span class="muted" id="setup-pending"></span></summary>
           <ol class="steps" id="setup-steps"></ol>
-        </section>
+        </details>
         <div class="stat-grid" id="status-cards"></div>
         <section class="panel" aria-labelledby="plan-title">
           <div class="panel-head"><div><h2 id="plan-title">通知计划</h2>
-            <p class="muted">北京时间。每次运行都会重新读取开关和接收人，修改后无需重启。</p></div>
+            <p class="muted">按北京时间执行，展开生成结果可查看报表日期和运行明细。</p></div>
             <button type="button" class="button ghost" data-go="notifications">管理通知</button></div>
-          <div class="table-scroll"><table><thead><tr><th scope="col">通知</th><th scope="col">时间</th><th scope="col">状态</th>
+          <div class="table-scroll"><table class="plan-table"><thead><tr><th scope="col">通知</th><th scope="col">发送计划</th><th scope="col">状态</th>
             <th scope="col">最近一次运行</th><th scope="col">生成结果</th><th scope="col">飞书送达</th></tr></thead><tbody id="lane-rows"></tbody></table></div>
         </section>
         <section class="panel" aria-labelledby="recent-title">
           <div class="panel-head"><h2 id="recent-title">最近发送</h2>
             <button type="button" class="button ghost" data-go="deliveries">全部记录</button></div>
-          <div class="table-scroll"><table><thead><tr><th scope="col">时间</th><th scope="col">通知</th><th scope="col">接收人</th>
+          <div class="table-scroll"><table class="recent-table"><thead><tr><th scope="col">时间</th><th scope="col">通知</th><th scope="col">接收人</th>
             <th scope="col">状态</th></tr></thead><tbody id="recent-rows"></tbody></table></div>
         </section>
       </section>
 
       <!-- ============================================================ 店铺与运营 -->
       <section data-panel="stores" hidden data-title="店铺与运营"
-               data-subtitle="店铺来自 SparkX Token 授权的 Profile。为店铺指定运营后，这家店出现问题时群消息会 @ 对应运营；未指定时照常发送，标注「未映射运营」。">
+               data-subtitle="管理 SparkX 授权店铺的通知开关和运营分配。">
         <div id="stores-status" class="notice" role="status" hidden></div>
         <section class="panel">
           <div class="toolbar">
@@ -93,7 +115,7 @@
           </div>
           <div class="table-scroll"><table class="stores-table"><thead><tr>
             <th scope="col" class="col-check"><input type="checkbox" id="select-all" aria-label="选择全部显示的店铺"></th>
-            <th scope="col">店铺</th><th scope="col">站点</th><th scope="col">类型</th><th scope="col">运营</th>
+            <th scope="col"><span class="wide-label">店铺</span><span class="narrow-label">全选当前列表</span></th><th scope="col">站点</th><th scope="col">类型</th><th scope="col">运营</th>
             <th scope="col">纳入通知</th><th scope="col" class="col-actions"><span class="sr-only">操作</span></th></tr></thead>
             <tbody id="store-rows"></tbody></table></div>
         </section>
@@ -152,11 +174,13 @@
                 <label class="check"><input type="checkbox" name="to_group">通知群</label>
                 <label class="check"><input type="checkbox" name="mention_operators">群内 @ 日报点名店铺的运营</label>
                 <label class="check"><input type="checkbox" name="to_lead">总负责人（私聊）</label></fieldset>
-              <div class="prompt-field"><div class="prompt-head"><label for="prompt-daily">DeepSeek 任务说明</label>
-                <span class="muted prompt-state" data-prompt-state="daily"></span>
+              <details class="prompt-field">
+                <summary>DeepSeek 任务说明 <span class="muted prompt-state" data-prompt-state="daily"></span></summary>
+                <div class="prompt-head"><label for="prompt-daily">报告重点</label>
                 <button type="button" class="button ghost small" data-reset-prompt="daily">恢复默认</button></div>
                 <textarea id="prompt-daily" name="prompt" rows="8" maxlength="4000" spellcheck="false"></textarea>
-                <p class="hint">系统自动附加统计日期、店铺范围和输出格式。仅需填写报告重点。</p></div>
+                <p class="hint">系统自动附加统计日期、店铺范围和输出格式。仅需填写报告重点。</p>
+              </details>
             </div>
             <div class="panel-foot"><span class="preview-state" data-preview-state="daily"></span>
               <button type="button" class="button secondary" data-preview="daily">预览</button>
@@ -175,12 +199,14 @@
                 <label class="check"><input type="checkbox" name="to_operators">运营私聊（只含其店铺）</label></fieldset>
               <fieldset class="field-group"><legend>频率</legend>
                 <label class="check"><input type="checkbox" name="weekly">仅每周一发送</label></fieldset>
-              <div class="prompt-field"><div class="prompt-head"><label for="prompt-review">DeepSeek 任务说明</label>
-                <span class="muted prompt-state" data-prompt-state="review"></span>
+              <details class="prompt-field">
+                <summary>DeepSeek 任务说明 <span class="muted prompt-state" data-prompt-state="review"></span></summary>
+                <div class="prompt-head"><label for="prompt-review">报告重点</label>
                 <button type="button" class="button ghost small" data-reset-prompt="review">恢复默认</button></div>
                 <textarea id="prompt-review" name="prompt" rows="10" maxlength="4000" spellcheck="false"></textarea>
                 <p class="hint">系统按店铺映射归组。飞书里点运营姓名，可一起查看该运营的活动表格和复盘说明。
-                  SparkX 返回的数据和官方 Skill 的要求优先，这里的任务说明是第二优先级。</p></div>
+                  SparkX 返回的数据和官方 Skill 的要求优先，这里的任务说明是第二优先级。</p>
+              </details>
             </div>
             <div class="panel-foot"><span class="preview-state" data-preview-state="review"></span>
               <button type="button" class="button secondary" data-preview="review">预览</button>
@@ -209,12 +235,14 @@
                 <label class="field"><span>低转化 · CVR &lt;（%）</span><input type="number" name="cvr_low" min="0" step="0.5"></label>
                 <label class="field"><span>高转化 · ACOS ≤（%）</span><input type="number" name="acos_good" min="1" step="1"></label>
                 <label class="field"><span>高转化 · 最少广告订单</span><input type="number" name="min_orders_good" min="1" step="1"></label></fieldset>
-              <div class="prompt-field"><div class="prompt-head"><label for="prompt-hourly">补充说明（可选）</label>
-                <span class="muted prompt-state" data-prompt-state="hourly"></span>
+              <details class="prompt-field">
+                <summary>补充说明（可选） <span class="muted prompt-state" data-prompt-state="hourly"></span></summary>
+                <div class="prompt-head"><label for="prompt-hourly">提醒偏好</label>
                 <button type="button" class="button ghost small" data-reset-prompt="hourly">清空</button></div>
                 <textarea id="prompt-hourly" name="prompt" rows="3" maxlength="4000" spellcheck="false"
                           placeholder="例如：建议写得更具体，优先提醒花费最高的活动。"></textarea>
-                <p class="hint">只提醒通过 SparkX 当日数据核验且达到阈值的活动。</p></div>
+                <p class="hint">只提醒通过 SparkX 当日数据核验且达到阈值的活动。</p>
+              </details>
             </div>
             <div class="panel-foot"><span class="preview-state" data-preview-state="hourly"></span>
               <button type="button" class="button secondary" data-preview="hourly">预览</button>
@@ -236,7 +264,7 @@
         <div class="grid-2">
           <section class="panel" aria-labelledby="sparkx-conn-title">
             <div class="panel-head"><div><h2 id="sparkx-conn-title">连接</h2><p class="muted">MCP Token 只写不读，保存后不会回显。</p></div>
-              <span class="badge" id="sparkx-badge"></span></div>
+              <span class="badge" id="sparkx-badge">读取中</span></div>
             <div class="panel-body">
               <dl class="facts" id="sparkx-facts"></dl>
               <form id="sparkx-form" class="stack" autocomplete="off">
@@ -251,8 +279,8 @@
           </section>
           <section class="panel" aria-labelledby="skills-title">
             <div class="panel-head"><div><h2 id="skills-title">官方 Skills</h2>
-              <p class="muted">从 GitHub SparkXAI/SparkXAI-MCP 安装官方清单里的只读 Skill（查询方法、口径和分析流程）和写入 Skill（修改广告的流程）；写入 Skill 只在「广告写入」开启时使用。</p></div>
-              <span class="badge" id="skills-badge"></span></div>
+              <p class="muted">从 SparkXAI/SparkXAI-MCP 同步官方查询、分析与广告写入技能。</p></div>
+              <span class="badge" id="skills-badge">待同步</span></div>
             <div class="panel-body">
               <dl class="facts" id="skills-facts"></dl>
               <p class="hint">后台每小时检查官方更新。新增技能会自动列入下方目录，已保存的启停选择继续生效。</p>
@@ -264,8 +292,19 @@
         </div>
         <section class="panel" aria-labelledby="skills-list-title">
           <div class="panel-head"><div><h2 id="skills-list-title">选择使用的 Skills</h2>
-            <p class="muted">勾选的只读 Skill 提供给 DeepSeek（三条通知和飞书问答），改动下次运行生效。基础查询 Skill 始终启用；写入 Skill 不能单独勾选，随「广告写入」开关一起启用，只用于负责人在飞书里的修改。</p></div>
+            <p class="muted">选择 DeepSeek 可用的查询技能，下次运行生效。基础查询始终启用，写入技能由下方「广告写入」开关管理。</p></div>
             <span class="muted" id="skills-summary"></span></div>
+          <div class="toolbar skills-toolbar" role="search" aria-label="查找技能">
+            <label class="search"><span class="sr-only">搜索技能、用途、工具或权限</span>
+              <input type="search" id="skill-search" placeholder="搜索技能、用途、工具或权限" autocomplete="off" aria-controls="skills-rows"></label>
+            <label class="site-filter"><span class="sr-only">技能类型</span>
+              <select id="skill-filter" aria-controls="skills-rows">
+                <option value="">全部技能</option><option value="read">只读技能</option>
+                <option value="write">写入技能</option><option value="on">使用中</option><option value="off">未使用</option>
+              </select></label>
+            <button type="button" id="skill-clear" class="button ghost small" disabled>清空筛选</button>
+            <span id="skill-count" class="muted toolbar-end" role="status"></span>
+          </div>
           <fieldset id="skills-choices" aria-labelledby="skills-list-title"><div class="table-scroll"><table class="skills-table"><thead><tr><th scope="col">启用</th><th scope="col">Skill</th>
             <th scope="col">版本</th><th scope="col">状态</th><th scope="col">工具与资料</th><th scope="col">用途</th></tr></thead>
             <tbody id="skills-rows"></tbody></table></div></fieldset>
@@ -350,13 +389,22 @@
 
       <!-- ============================================================ 发送记录 -->
       <section data-panel="deliveries" hidden data-title="发送记录" data-subtitle="最近 30 条通知和问答回复。「可能已提交」的消息不会自动重发。">
-        <section class="panel"><div class="table-scroll"><table><thead><tr><th scope="col">时间</th><th scope="col">通知</th>
+        <section class="panel">
+          <div class="toolbar delivery-toolbar" role="search" aria-label="筛选发送记录">
+            <label class="search"><span class="sr-only">搜索接收人、标题或通知</span>
+              <input id="delivery-search" type="search" placeholder="搜索接收人、标题或通知" autocomplete="off" aria-controls="delivery-rows"></label>
+            <label class="site-filter"><span class="sr-only">按发送状态筛选</span>
+              <select id="delivery-status" aria-controls="delivery-rows"><option value="">全部状态</option></select></label>
+            <button type="button" class="button ghost small" id="delivery-clear" disabled>清空筛选</button>
+            <span id="delivery-count" class="muted toolbar-end" role="status" title="当前显示 / 本次加载"></span>
+          </div>
+          <div class="table-scroll"><table class="deliveries-table"><thead><tr><th scope="col">时间</th><th scope="col">通知</th>
           <th scope="col">接收人</th><th scope="col">标题</th><th scope="col">状态</th><th scope="col">说明</th></tr></thead>
           <tbody id="delivery-rows"></tbody></table></div></section>
         <section class="panel" aria-labelledby="archive-title">
           <div class="panel-head"><div><h2 id="archive-title">Excel 存档</h2>
             <p class="muted">每条通知消息附带的 Excel 文件（文件名带统计日期），保存在服务器 data/reports，这里列出最近 80 个。</p></div></div>
-          <div class="table-scroll"><table><thead><tr><th scope="col">保存时间</th><th scope="col">通知</th><th scope="col">文件</th>
+          <div class="table-scroll"><table class="archive-table"><thead><tr><th scope="col">保存时间</th><th scope="col">通知</th><th scope="col">文件</th>
             <th scope="col">大小</th><th scope="col"><span class="sr-only">下载</span></th></tr></thead>
             <tbody id="archive-rows"></tbody></table></div>
         </section>

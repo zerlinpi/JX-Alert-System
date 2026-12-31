@@ -126,6 +126,20 @@ test("lane form values are validated before saving", () => {
   assert.throws(() => consoleUi.lanePayload({ ...values, hourly: { ...values.hourly, start_hour: "23", end_hour: "9" } }), /时段/);
   assert.throws(() => consoleUi.lanePayload({ ...values, hourly: { ...values.hourly, min_clicks: "" } }), /阈值/);
   assert.throws(() => consoleUi.lanePayload({ ...values, daily: { ...values.daily, prompt: "字".repeat(4001) } }), /4000/);
+  for (const [field, value] of [["min_clicks", ""], ["start_hour", "9.5"], ["end_hour", "25"], ["low_spend", "30"], ["cvr_low", "101"]]) {
+    const invalid = { ...values, hourly: { ...values.hourly, [field]: value } };
+    assert.throws(() => consoleUi.lanePayload(invalid), { lane: "hourly", field });
+  }
+});
+
+test("preview validates only the selected rule and points to a field when it fails", () => {
+  const values = { daily: { enabled: true, prompt: "日报默认" }, review: { prompt: "字".repeat(4001) }, hourly: { start_hour: "" } };
+  const preview = consoleUi.lanePayload(values, { daily: "日报默认" }, "daily");
+  assert.deepEqual(Object.keys(preview), ["daily"]);
+  assert.equal(preview.daily.prompt, "");
+  assert.equal(preview.daily.enabled, true);
+  assert.throws(() => consoleUi.lanePayload(values, {}, "review"), { lane: "review", field: "prompt" });
+  assert.throws(() => consoleUi.lanePayload(values, {}, "hourly"), { lane: "hourly", field: "start_hour" });
 });
 
 test("the setup checklist follows the overview", () => {

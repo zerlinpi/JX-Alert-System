@@ -10,9 +10,9 @@
   }
 })(typeof self !== "undefined" ? self : this, function () {
   const LANES = {
-    daily: { label: "08:30 广告日报", when: "每天 08:30" },
-    review: { label: "广告异常复盘", when: "每天 08:30（可选仅周一）" },
-    hourly: { label: "每小时实时监控", when: "发送时段内每小时" },
+    daily: { label: "广告日报" },
+    review: { label: "广告异常复盘" },
+    hourly: { label: "实时监控" },
   };
   const OUTBOX = {
     DELIVERED: ["已送达", "ok"], PENDING: ["等待发送", "info"], RETRY: ["等待重试", "warn"],
@@ -26,8 +26,13 @@
   const TOGGLES = { daily: ["enabled", "to_group", "mention_operators", "to_lead"],
                     review: ["enabled", "to_group", "mention_operators", "to_lead", "to_operators", "weekly"],
                     hourly: ["enabled", "to_group", "mention_operators", "to_lead", "to_operators"] };
-  const NUMBERS = ["start_hour", "end_hour", "high_spend", "low_spend", "min_clicks", "acos_high", "cvr_low",
-                   "acos_good", "min_orders_good"];
+  // Match reports.settings.validate so a rejected field can be shown even in a collapsed rule.
+  const HOURLY_LIMITS = {
+    start_hour: ["开始时间", 0, 23], end_hour: ["结束时间", 1, 24],
+    high_spend: ["高花费线", 1, 100000], low_spend: ["低花费起算", 0, 100000],
+    min_clicks: ["最少点击", 1, 10000], acos_high: ["低转化 ACOS", 1, 1000], cvr_low: ["低转化 CVR", 0, 100],
+    acos_good: ["高转化 ACOS", 1, 100], min_orders_good: ["最少广告订单", 1, 1000],
+  };
   const INTEGERS = ["start_hour", "end_hour", "min_clicks", "min_orders_good"];
   const MAX_OPERATORS = 10;
   const MAX_LEADS = 10;
@@ -80,6 +85,15 @@
   function runLabel(status) {
     const found = RUNS[status];
     return found ? { text: found[0], tone: found[1] } : { text: status || "尚未运行", tone: "" };
+  }
+
+  function scheduleText(lane, config) {
+    if (lane !== "hourly") return (config.weekly ? "每周一" : "每天") + " 08:30";
+    const { start_hour: start, end_hour: end } = config;
+    if ([start, end].some(value => value == null || value === "" || !Number.isInteger(Number(value)))
+      || +start < 0 || +end > 24 || +start >= +end) return "时段待填写";
+    const hour = value => String(+value).padStart(2, "0") + ":00";
+    return hour(start) + "–" + hour(end) + " 每小时";
   }
 
   function laneResult(last) {
@@ -213,22 +227,36 @@
     return value === String(fallback || "").trim() ? "" : value;
   }
 
-  function lanePayload(values, defaults) {
+  function invalidSetting(lane, field, message) {
+    return Object.assign(new Error(message), { lane, field });
+  }
+
+  function lanePayload(values, defaults, onlyLane) {
     const lanes = {};
     for (const [lane, keys] of Object.entries(TOGGLES)) {
+      if (onlyLane && lane !== onlyLane) continue;
       lanes[lane] = {};
       for (const key of keys) lanes[lane][key] = Boolean(values[lane] && values[lane][key]);
       lanes[lane].prompt = promptValue(values[lane] && values[lane].prompt, defaults && defaults[lane]);
-      if (lanes[lane].prompt.length > 4000) throw new Error("任务说明不能超过 4000 字。");
+      if (lanes[lane].prompt.length > 4000) throw invalidSetting(lane, "prompt", "任务说明不能超过 4000 字。");
+      if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(lanes[lane].prompt)) {
+        throw invalidSetting(lane, "prompt", "请移除任务说明中的无效控制字符。");
+      }
     }
-    for (const key of NUMBERS) {
+    if (!lanes.hourly) return lanes;
+    for (const [key, [label, min, max]] of Object.entries(HOURLY_LIMITS)) {
       const raw = values.hourly ? values.hourly[key] : undefined;
       const number = Number(raw);
-      if (raw === "" || raw === undefined || raw === null || !Number.isFinite(number)) throw new Error("请填写完整的监控阈值。");
-      lanes.hourly[key] = INTEGERS.includes(key) ? Math.trunc(number) : number;
+      if (raw === "" || raw == null || !Number.isFinite(number)) {
+        throw invalidSetting("hourly", key, "请填写完整的监控阈值，缺少「" + label + "」。");
+      }
+      if (number < min || number > max || (INTEGERS.includes(key) && !Number.isInteger(number))) {
+        throw invalidSetting("hourly", key, label + "须为 " + min + " 至 " + max + (INTEGERS.includes(key) ? " 的整数。" : " 之间的数。"));
+      }
+      lanes.hourly[key] = number;
     }
-    if (lanes.hourly.start_hour >= lanes.hourly.end_hour) throw new Error("发送时段的开始须早于结束。");
-    if (lanes.hourly.low_spend >= lanes.hourly.high_spend) throw new Error("低花费起算须小于高花费线。");
+    if (lanes.hourly.start_hour >= lanes.hourly.end_hour) throw invalidSetting("hourly", "start_hour", "发送时段的开始须早于结束。");
+    if (lanes.hourly.low_spend >= lanes.hourly.high_spend) throw invalidSetting("hourly", "low_spend", "低花费起算须小于高花费线。");
     return lanes;
   }
 
@@ -385,10 +413,14 @@
       if (tone) head.append(badge(tone));
       node.append(head, el("strong", value), ...[].concat(detail).filter(Boolean).map((line) => el("span", line, "detail")));
       if (view) {
-        const link = el("button", "设置", "button ghost small link");
+        const link = el("button", view === "stores" ? "管理" : "设置", "button ghost small link");
+        link.setAttribute("aria-label", link.textContent + title);
         link.type = "button";
-        link.addEventListener("click", () => show(view));
-        node.append(link);
+        link.addEventListener("click", () => {
+          if (view === "notifications") selectSettings(false);
+          show(view);
+        });
+        head.append(link);
       }
       return node;
     }
@@ -398,6 +430,7 @@
       const required = steps.filter((step) => !step.optional);
       const done = required.filter((step) => step.done).length;
       $("setup-panel").hidden = done === required.length;
+      $("setup-pending").textContent = required.filter(step => !step.done).map(step => step.title).join("、");
       setBadge($("setup-progress"), { text: `已完成 ${done}/${required.length}`, tone: done === required.length ? "ok" : "info" });
       $("setup-steps").replaceChildren(...steps.map((step, index) => {
         const item = el("li", null, "step" + (step.done ? " done" : ""));
@@ -408,11 +441,26 @@
         else if (step.view) {
           action = el("button", "去设置", "button secondary small");
           action.type = "button";
-          action.addEventListener("click", () => show(step.view));
+          action.addEventListener("click", () => {
+            if (step.key === "recipients") selectSettings(false);
+            show(step.view);
+          });
         } else action = badge({ text: "需服务器配置", tone: "warn" });
         item.append(el("span", step.done ? "✓" : String(index + 1), "step-mark"), text, action);
         return item;
       }));
+    }
+
+    function runDetails(last) {
+      if (!last) return "暂无记录";
+      const text = laneResult(last);
+      const split = text.indexOf("；");
+      const tone = runLabel(last.status).tone;
+      if (split < 0) return el("span", text, "run-label " + tone);
+      const details = el("details", null, "run-details " + tone);
+      const label = last.findings > 0 && last.status === "SUCCEEDED" ? "筛出 " + last.findings + " 项" : text.slice(0, split);
+      details.append(el("summary", label), el("p", text.slice(split + 1)));
+      return details;
     }
 
     async function loadOverview() {
@@ -423,26 +471,27 @@
       const skills = data.skills || {};
       renderSetup(data);
       $("status-cards").replaceChildren(
-        stat("SparkX MCP", sparkx.configured ? "已连接" : "未配置",
+        stat("SparkX MCP", sparkx.configured ? "已配置" : "未配置",
           skills.installed ? `官方 Skills ${skills.release || ""}（${skills.count} 个）` : "官方 Skills 未安装",
           !sparkx.configured ? { text: "待配置", tone: "warn" }
             : (data.writes || {}).enabled ? { text: "广告写入已开启", tone: "warn" } : { text: "只读", tone: "ok" }, "sparkx"),
         stat("DeepSeek", deepseek.configured ? (deepseek.model || "已配置") : "未配置",
           deepseek.configured ? (deepseek.thinking === false ? "深度思考已关闭" : "深度思考已开启") : "未配置时三条通知不会运行",
-          deepseek.configured ? { text: "可用", tone: "ok" } : { text: "待配置", tone: "warn" }, "deepseek"),
+          deepseek.configured ? { text: "已配置", tone: "ok" } : { text: "待配置", tone: "warn" }, "deepseek"),
         stat("飞书发送", feishu.delivery_enabled ? "已开启" : (feishu.dry_run ? "演练模式" : "未开启"),
           "通知群：" + (feishu.group || "未设置") + (feishu.bot_enabled ? " · 机器人已开启" : " · 机器人未开启"),
-          feishu.delivery_enabled ? null : { text: "不发送", tone: "warn" }, "notifications"),
+          !feishu.delivery_enabled ? { text: "不发送", tone: "warn" }
+            : feishu.scheduler_enabled ? { text: "定时开启", tone: "ok" } : { text: "定时关闭", tone: "warn" }, "notifications"),
         stat("店铺", `${stores.monitored || 0} / ${stores.authorized || 0}`,
-          [`纳入通知 / Token 授权；${stores.mapped || 0} 家已指定运营；更新于 ${formatTime(stores.roster_at)}`,
+          [`纳入通知 / 授权店铺 · 已分配 ${stores.mapped || 0} 家`,
            Object.keys(stores.sites || {}).length ? "纳入通知：" + Object.entries(stores.sites)
              .sort((a, b) => b[1] - a[1]).map(([site, count]) => `${site} ${count}`).join(" · ") : ""], null, "stores"));
       const lanes = data.lanes || {};
       fill("lane-rows", Object.entries(LANES).map(([key, meta]) => {
         const lane = lanes[key] || {}, last = lane.last || null;
-        const when = key === "hourly" && lane.start_hour !== undefined ? `每小时 ${lane.start_hour}:05–${lane.end_hour}:00` : meta.when;
+        const when = scheduleText(key, lane);
         return row([meta.label, when, badge(lane.enabled ? { text: "开启", tone: "ok" } : { text: "关闭", tone: "" }),
-          last ? formatTime(last.at) : "—", laneResult(last), badge(runDelivery(last))]);
+          last ? formatTime(last.at) : "—", runDetails(last), badge(runDelivery(last))]);
       }), "", 6);
       fill("recent-rows", (data.recent || []).map((item) => row([formatTime(item.created_at), item.lane, item.recipient,
         badge(statusLabel(item.status))])), "还没有发送记录。", 4);
@@ -487,7 +536,7 @@
     function renderStores() {
       const data = state.stores;
       if (!data) return;
-      $("roster-time").textContent = "店铺列表更新于 " + formatTime(data.roster_at);
+      $("roster-time").textContent = data.roster_at ? "更新于 " + formatTime(data.roster_at) : "尚未刷新";
       renderSites(data.rows);
       const counts = storeCounts(data.rows, state.site);
       for (const span of doc.querySelectorAll("[data-count]")) span.textContent = String(counts[span.dataset.count]);
@@ -503,7 +552,9 @@
           renderBulk();
         });
         const name = el("div", null, "store-name");
-        name.append(el("strong", store.short_name), el("span", store.name + (store.authorized ? "" : "（Token 已不再授权）")));
+        name.append(el("strong", store.short_name || store.name));
+        if (store.name && store.short_name && store.name !== store.short_name) name.append(el("span", store.name));
+        if (!store.authorized) name.append(el("span", "授权已失效", "danger-text"));
         const toggle = el("label", null, "switch");
         const input = doc.createElement("input");
         input.type = "checkbox"; input.setAttribute("role", "switch"); input.checked = store.monitored;
@@ -633,7 +684,7 @@
     }
 
     function renderRuleList(values, dirty) {
-      const titles = { daily: "广告日报", review: "广告异常复盘", hourly: "实时监控" };
+      const titles = Object.fromEntries(Object.entries(LANES).map(([key, meta]) => [key, meta.label]));
       const people = state.recipients;
       const count = Object.values(values).filter(rule => rule.enabled).length;
       $("rule-count").textContent = (dirty ? "未保存 · " : "") + count + " / 3 项启用";
@@ -657,11 +708,7 @@
           targets.push(title + (people && !leadNames(people[kind]) ? "未设置" : ""));
         }
         if (config.to_operators) targets.push("对应运营");
-        const incomplete = !targets.length || targets.some(target => target.endsWith("未设置"));
-        const hour = value => String(value).padStart(2, "0") + ":00";
-        const when = lane === "hourly" ? (config.start_hour && config.end_hour ?
-          hour(config.start_hour) + "–" + hour(config.end_hour) + " 每小时" : "时段待填写")
-          : (config.weekly ? "每周一" : "每天") + " 08:30";
+        const when = scheduleText(lane, config);
         let tr = $("rule-" + lane);
         if (!tr) {
           const edit = el("button", "", "button ghost small");
@@ -680,8 +727,23 @@
         title.querySelector("strong").textContent = titles[lane];
         if (JSON.stringify(saved[lane]) !== JSON.stringify(config)) title.querySelector("strong").append(el("small", "未保存"));
         timing.textContent = when;
-        target.textContent = targets.join("、") || "未选接收对象";
-        target.classList.toggle("unassigned", config.enabled && incomplete);
+        target.replaceChildren();
+        if (!targets.length) targets.push("未选接收对象");
+        targets.forEach((label, index) => {
+          const missing = label.endsWith("未设置");
+          const item = el(missing ? "button" : "span", label);
+          if (missing) {
+            item.type = "button";
+            item.addEventListener("click", () => {
+              selectSettings(false);
+              (label.startsWith("通知群") ? $("load-groups") :
+                doc.querySelector(lane === "daily" ? '[data-lead="company"]' : '[data-lead="ad"]')).focus();
+            });
+          }
+          if (config.enabled && (missing || label === "未选接收对象")) item.className = "unassigned";
+          if (index) target.append("、");
+          target.append(item);
+        });
         setBadge(enabled.firstChild, config.enabled ? { text: "启用", tone: "ok" } : { text: "停用", tone: "" });
         action.firstChild.setAttribute("aria-expanded", String(open));
         action.firstChild.setAttribute("aria-label", (open ? "收起" : "编辑") + titles[lane]);
@@ -689,19 +751,23 @@
       }
     }
 
-    function renderLanes() {
+    function renderLanes(submitted) {
       const lanes = state.reports.lanes;
+      const saved = {};
       for (const section of doc.querySelectorAll("#lanes-form [data-lane]")) {
         const lane = section.dataset.lane;
+        saved[lane] = {};
         for (const input of section.querySelectorAll("input, textarea")) {
-          if (input.type === "checkbox") input.checked = Boolean(lanes[lane][input.name]);
-          else if (input.name === "prompt") input.value = lanes[lane].prompt || defaultPrompt(lane);
-          else input.value = lanes[lane][input.name];
+          const name = input.name, value = lanes[lane][name];
+          const property = input.type === "checkbox" ? "checked" : "value";
+          saved[lane][name] = property === "checked" ? Boolean(value) : name === "prompt" ? value || defaultPrompt(lane) : String(value);
+          // A save updates the baseline for every field, but leaves edits made during the request intact.
+          if (!submitted || input[property] === submitted[lane][name]) input[property] = saved[lane][name];
         }
         renderPromptState(lane);
       }
       if (!$("rule-daily")) $("rule-rows").replaceChildren();
-      state.saved = JSON.stringify(formValues());
+      state.saved = JSON.stringify(saved);
       $("lanes-updated").textContent = state.reports.updated_at ? "上次保存：" + formatTime(state.reports.updated_at) : "当前为默认设置";
       renderDirty();
     }
@@ -727,12 +793,30 @@
       renderRuleList(values, dirty);
     }
 
+    function showSettingError(error) {
+      if (error.lane && error.field) {
+        state.editingLane = error.lane;
+        selectSettings(true);
+        renderDirty();
+        const input = $("edit-" + error.lane).querySelector('[name="' + error.field + '"]');
+        const collapsed = input.closest("details");
+        if (collapsed) collapsed.open = true;
+        input.focus();
+        input.scrollIntoView?.({ block: "center" });
+      }
+      toast(error.message, "error");
+    }
+
     async function loadNotifications() {
+      const previousReports = state.reports;
       const [recipients, reports] = await Promise.all([
         guarded(() => api("/console/api/recipients")), guarded(() => api("/console/api/reports"))]);
       if (recipients) { state.recipients = recipients; renderRecipients(); }
       // Reloading recipients or returning to this page must not overwrite an unsaved draft.
-      if (reports && $("lanes-savebar").hidden) { state.reports = reports; renderLanes(); }
+      if (reports && state.reports === previousReports && !$("save-lanes").disabled && $("lanes-savebar").hidden) {
+        state.reports = reports;
+        renderLanes();
+      }
       else if (state.reports) renderDirty();
       // Previews started earlier (also before a page reload) are still on the server for 30 minutes.
       for (const lane of Object.keys(LANES)) {
@@ -903,7 +987,7 @@
     async function requestPreview(lane, options) {
       const { fresh = false, button = null, test = false } = options || {};
       let lanes;
-      try { lanes = lanePayload(formValues(), state.reports.default_prompts); } catch (error) { toast(error.message, "error"); return; }
+      try { lanes = lanePayload(formValues(), state.reports.default_prompts, lane); } catch (error) { showSettingError(error); return; }
       const body = { lane, draft: lanes[lane] };
       if (fresh) body.fresh = true;
       const data = await guarded(() => api("/console/api/reports/preview", { method: "POST", body }), button);
@@ -941,6 +1025,28 @@
         list.append(el("dt", term), dd);
       }
     }
+
+    const skillSearch = $("skill-search"), skillFilter = $("skill-filter");
+    function filterSkills() {
+      const query = skillSearch.value.trim().toLowerCase(), filter = skillFilter.value;
+      // Keep hidden checkboxes in the DOM so saving never resets a filtered-out choice.
+      const items = $("skills-rows").querySelectorAll("tr[data-kind]");
+      let visible = 0;
+      for (const item of items) {
+        item.hidden = Boolean((filter && filter !== item.dataset.kind && filter !== item.dataset.usage)
+          || (query && !item.textContent.toLowerCase().includes(query)));
+        if (!item.hidden) visible++;
+      }
+      $("skill-count").textContent = !items.length ? "" : visible ? "显示 " + visible + " / " + items.length + " 个" : "没有匹配的技能";
+      $("skill-clear").disabled = !skillSearch.value && !filter;
+    }
+    skillSearch.addEventListener("input", filterSkills);
+    skillFilter.addEventListener("change", filterSkills);
+    $("skill-clear").addEventListener("click", () => {
+      skillSearch.value = skillFilter.value = "";
+      filterSkills();
+      skillSearch.focus();
+    });
 
     function renderSkills(data) {
       const installed = data.installed;
@@ -1013,9 +1119,13 @@
         details.append(el("summary", counts.join(" · ")));
         if (tools.length) details.append(el("p", "工具：" + tools.join("、")));
         if (scopes.length) details.append(el("p", "权限：" + scopes.join("、")));
-        return row([box, name, skill.version || "—", status, tools.length || scopes.length ? details : counts.join(" · "),
+        const item = row([box, name, skill.version || "—", status, tools.length || scopes.length ? details : counts.join(" · "),
           skill.description || "—"]);
+        item.dataset.kind = skill.write ? "write" : "read";
+        item.dataset.usage = skill.state === "on" ? "on" : "off";
+        return item;
       }), "尚无官方 Skills，可点「立即同步」获取。", 6);
+      filterSkills();
       const used = catalog.filter((skill) => skill.state === "on").length;
       const present = catalog.filter((skill) => skill.state !== "unsupported" && skill.state !== "not_installed");
       const writes = present.filter((skill) => skill.write).length;
@@ -1097,13 +1207,16 @@
     }
 
     async function loadSparkx() {
-      const [data] = await Promise.all([guarded(() => api("/console/api/sparkx")), syncSkills(), loadWrites()]);
+      const background = Promise.all([syncSkills(), loadWrites()]);
+      const data = await guarded(() => api("/console/api/sparkx"));
+      if (!data) setBadge($("sparkx-badge"), { text: "读取失败", tone: "bad" });
       if (data) {
         state.sparkx = data;
         setBadge($("sparkx-badge"), data.configured ? { text: "已配置", tone: "ok" } : { text: "未配置", tone: "warn" });
         facts("sparkx-facts", [["接口", data.endpoint], ["Token", data.configured ? (data.token_source === "console" ? "已保存（管理台）" : "来自环境变量") : "未配置"],
           ["更新时间", formatTime(data.updated_at)]]);
       }
+      await background;
     }
 
     async function loadDeepseek() {
@@ -1115,7 +1228,7 @@
       }
       if (!data) return;
       state.deepseek = data;
-      setBadge($("deepseek-badge"), data.configured ? { text: "可用", tone: "ok" } : { text: "未配置", tone: "warn" });
+      setBadge($("deepseek-badge"), data.configured ? { text: "已配置", tone: "ok" } : { text: "未配置", tone: "warn" });
       facts("deepseek-facts", [["状态", data.configured ? "已配置" : "未配置"],
         ["密钥来源", data.key_source === "console" ? "管理台" : data.key_source === "environment" ? "环境变量" : data.key_source ? "私有文件" : "—"],
         ["更新时间", formatTime(data.updated_at)]]);
@@ -1126,13 +1239,42 @@
       $("deepseek-thinking").checked = data.thinking !== false;
     }
 
+    const deliverySearch = $("delivery-search"), deliveryStatus = $("delivery-status");
+    let deliveryRows = null;
+
+    function renderDeliveries() {
+      const query = deliverySearch.value.trim().toLowerCase(), status = deliveryStatus.value;
+      $("delivery-clear").disabled = !deliverySearch.value && !status;
+      if (!deliveryRows) return;
+      const visible = deliveryRows.filter(item => (!status || statusLabel(item.status).text === status)
+        && (!query || [item.recipient, item.title, item.lane].some(value => String(value || "").toLowerCase().includes(query))));
+      $("delivery-count").textContent = "显示 " + visible.length + " / " + deliveryRows.length + " 条";
+      fill("delivery-rows", visible.map(item => row([formatTime(item.created_at), item.lane, item.recipient, item.title,
+        badge(statusLabel(item.status)), item.error || (item.delivered_at ? "送达 " + formatTime(item.delivered_at) : "—")])),
+        deliveryRows.length ? "没有符合筛选条件的发送记录。" : "还没有发送记录。", 6);
+    }
+
+    deliverySearch.addEventListener("input", renderDeliveries);
+    deliveryStatus.addEventListener("change", renderDeliveries);
+    $("delivery-clear").addEventListener("click", () => {
+      deliverySearch.value = deliveryStatus.value = "";
+      renderDeliveries();
+      deliverySearch.focus();
+    });
+
     async function loadDeliveries() {
       const [data, files] = await Promise.all([guarded(() => api("/console/api/deliveries")),
         guarded(() => api("/console/api/archive"))]);
       if (data) {
-        fill("delivery-rows", data.rows.map((item) => row([formatTime(item.created_at), item.lane, item.recipient, item.title,
-          badge(statusLabel(item.status)), item.error || (item.delivered_at ? "送达 " + formatTime(item.delivered_at) : "—")])),
-          "还没有发送记录。", 6);
+        deliveryRows = data.rows;
+        // Different queue stages share a visible status, e.g. PREPARING and SUBMITTING both read 发送中.
+        const selected = deliveryStatus.value;
+        const statuses = new Set(deliveryRows.map(item => statusLabel(item.status).text));
+        if (selected) statuses.add(selected);
+        deliveryStatus.length = 1;
+        for (const status of statuses) deliveryStatus.append(el("option", status));
+        deliveryStatus.value = selected;
+        renderDeliveries();
       }
       if (files) {
         fill("archive-rows", files.rows.map((item) => {
@@ -1169,7 +1311,10 @@
     }
 
     for (const button of doc.querySelectorAll("[data-view]")) button.addEventListener("click", () => show(button.dataset.view));
-    for (const button of doc.querySelectorAll("[data-go]")) button.addEventListener("click", () => show(button.dataset.go));
+    for (const button of doc.querySelectorAll("[data-go]")) button.addEventListener("click", () => {
+      if (button.dataset.go === "notifications") selectSettings(true);
+      show(button.dataset.go);
+    });
     for (const button of doc.querySelectorAll("[data-refresh]")) button.addEventListener("click", () => loaders[button.dataset.refresh]());
     doc.addEventListener("visibilitychange", () => {
       if (doc.visibilityState === "visible" && state.view === "sparkx") syncSkills();
@@ -1289,11 +1434,17 @@
     $("lanes-revert").addEventListener("click", () => renderLanes());
     $("lanes-form").addEventListener("submit", async (event) => {
       event.preventDefault();
+      if ($("save-lanes").disabled) return;
+      const submitted = formValues();
       let lanes;
-      try { lanes = lanePayload(formValues(), state.reports.default_prompts); } catch (error) { toast(error.message, "error"); return; }
+      try { lanes = lanePayload(submitted, state.reports.default_prompts); } catch (error) { showSettingError(error); return; }
       const data = await guarded(() => api("/console/api/reports", {
         method: "POST", body: { revision: state.reports.revision, lanes } }), $("save-lanes"));
-      if (data) { state.reports = data; renderLanes(); toast("通知设置已保存，下次运行生效。"); }
+      if (data) {
+        state.reports = data;
+        renderLanes(submitted);
+        toast($("lanes-savebar").hidden ? "通知设置已保存，下次运行生效。" : "已保存提交的设置，后续修改仍需保存。");
+      }
     });
     for (const button of doc.querySelectorAll("[data-preview]")) {
       button.addEventListener("click", () => requestPreview(button.dataset.preview, { button }));
