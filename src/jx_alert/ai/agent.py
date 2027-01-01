@@ -19,7 +19,7 @@ import anyio
 
 from jx_alert.sparkx import skills as skill_store
 from jx_alert.sparkx import stores as directory_module
-from jx_alert.sparkx import write_mode
+from jx_alert.sparkx import write_access, write_mode
 from jx_alert.sparkx.client import WRITE_READS, WRITE_TOOLS, agent_tools, call_raw, open_session
 
 _LOG = logging.getLogger(__name__)
@@ -75,6 +75,8 @@ BLOCKED_WRITE = ("未执行：修改广告必须先得到对方确认。本轮�
                  "列成表，最后写「回复「确认执行」后我再修改」，等对方回复「确认执行」后再调用。")
 WRITE_LIMIT_REACHED = "未执行：本轮修改次数已达上限。请把已完成和剩下的改动分别列出，剩下的等对方再次确认。"
 WRITE_SWITCHED_OFF = "未执行：「广告写入」已被关闭，不能再修改。请说明哪些改动已经完成、哪些没有执行。"
+WRITE_SCOPE_DENIED = "未执行：目标店铺未获写入授权或无法核实，整批已拦截。不要拆分重试或声称修改成功。"
+WRITE_ACCESS_CHANGED = "未执行：写入权限已变更或无法核实，请重新提交修改计划并确认。"
 
 
 class WriteGate:
@@ -88,18 +90,25 @@ class WriteGate:
     that may not run is BLOCKED.
     """
 
-    def __init__(self, *, confirmed, record=None, limit=MAX_WRITES, still_on=None):
+    def __init__(self, *, confirmed, record=None, limit=MAX_WRITES, still_on=None, profiles=None, recheck=None):
         self.confirmed, self.record, self.limit, self.count, self.attempts = bool(confirmed), record, limit, 0, 0
         self.still_on = still_on
+        self.profiles = profiles
+        self.recheck = recheck
+        self.blocked_reason = None
 
-    def refusal(self):
+    def refusal(self, name, arguments):
         """None when the next write call may run, else the text the model gets instead of a result."""
         if not self.confirmed:
             return BLOCKED_WRITE
+        if self.blocked_reason:
+            return self.blocked_reason
         if self.count >= self.limit:
             return WRITE_LIMIT_REACHED
         if self.still_on is not None and not self.still_on():
             return WRITE_SWITCHED_OFF
+        if self.profiles is not None and not write_access.covers(name, arguments, self.profiles):
+            return WRITE_SCOPE_DENIED
         return None
 
     async def note(self, name, arguments, status, text=None, *, attempt=None):
@@ -173,10 +182,10 @@ PRIORITY = (
 
 READ_ONLY_RULE = ("- 你只能查询，无法修改任何广告、预算、出价、托管组或店铺设置。用户要求修改时，说明这里只能查询，"
                   "可以给出具体建议，请运营在 SparkX 或亚马逊广告后台操作；不要声称已经执行了任何修改。\n")
-# Write mode (owner's 「广告写入」 switch on, the requester is a 负责人). The gate in converse enforces
+# Write mode (owner's 「广告写入」 switch on, the requester has a grant). The gate in converse enforces
 # the confirmation whatever the model does; these lines tell the model how to work with it.
 WRITE_PLAN_RULE = (
-    "- 广告写入已开启，对方是负责人：可以按 SparkX 官方写入 Skill（如 sparkx-edit-ads）修改广告，每次修改分两轮。"
+    "- 广告写入已开启，对方获得了写入授权：可以按 SparkX 官方写入 Skill（如 sparkx-edit-ads）修改广告，每次修改分两轮。"
     "这一轮只做准备：先读写入 Skill，再用只读工具查清对象（写入要用 get_entity_metadata 返回的内部 ID），"
     "把要改的店铺、对象名称和内部 ID、改动前 → 改动后列成表，说明影响（例如花费、是否不可恢复），"
     "最后一行写「回复「确认执行」后我再修改」。这一轮不要调用写入工具，系统会拦截；不要声称已经修改。\n")
@@ -186,8 +195,8 @@ WRITE_EXECUTE_RULE = (
     "再在 request 里加 confirmToken 原样调用第二次；不一致就停止，说明差异并请对方重新确认。"
     "执行后用只读工具读回核对，列出成功和失败的项；部分成功如实说明，不要自动重试失败项。\n")
 WRITE_DENIED_RULE = (
-    "- 广告写入只对负责人（总负责人、广告负责人）开放，对方不是负责人：你只能查询和给建议，不能修改任何广告。"
-    "对方要求修改时说明这一点，可以把建议的改动列清楚，请负责人在飞书里向你提出；不要声称已经执行了任何修改。\n")
+    "- 对方没有广告写入权限。你只能查询和给建议，不能修改任何广告。"
+    "仅在对方要求修改时说明这一点，建议联系管理员在广告写入页授权；不要声称已经执行了任何修改。\n")
 
 
 def system_prompt(*, now, tool_names, skills_index, roster, directory, instructions="", mode="report",
@@ -299,22 +308,35 @@ async def converse(client, messages, *, link, specs, settings, skills_index, max
                 skill_reads += 1
                 output = skill_store.read(settings, skills_index, str(arguments.get("skill") or ""),
                                           str(arguments.get("file") or "SKILL.md"), arguments.get("offset") or 0)
-            elif name in sparkx_names and name in WRITE_TOOLS:
+            elif name in WRITE_TOOLS and (name in sparkx_names or write_gate is not None):
                 # A change to live ads: only in a turn the requester confirmed, never more than the limit.
                 arguments = arguments if isinstance(arguments, dict) else {}
-                refusal = BLOCKED_WRITE if write_gate is None else await anyio.to_thread.run_sync(write_gate.refusal)
+                if name not in sparkx_names:
+                    refusal = WRITE_SCOPE_DENIED
+                elif write_gate is None:
+                    refusal = BLOCKED_WRITE
+                else:
+                    refusal = await anyio.to_thread.run_sync(write_gate.refusal, name, arguments)
                 if refusal is not None:
                     output = refusal
                     if write_gate is not None:
-                        await write_gate.note(name, arguments, "BLOCKED")
+                        write_gate.blocked_reason = refusal
+                        await write_gate.note(name, arguments, "BLOCKED", refusal if write_gate.confirmed else None)
                 else:
-                    write_gate.count += 1
-                    sparkx_calls += 1
-                    used.append(name)
+                    session = await link.get()
                     attempt = await write_gate.note(name, arguments, "RUNNING")
-                    text, failed = await call_raw(await link.get(), name, arguments, write=True)
-                    await write_gate.note(name, arguments, write_outcome(text, failed), text, attempt=attempt)
-                    output = clip(text if not failed or text else "工具返回错误（无详细信息）。")
+                    # Writing the audit row and opening MCP can take time. Recheck after both,
+                    # including the second call with a SparkX confirmation token.
+                    if write_gate.recheck is not None and not await anyio.to_thread.run_sync(write_gate.recheck):
+                        output = write_gate.blocked_reason = WRITE_ACCESS_CHANGED
+                        await write_gate.note(name, arguments, "BLOCKED", output, attempt=attempt)
+                    else:
+                        write_gate.count += 1
+                        sparkx_calls += 1
+                        used.append(name)
+                        text, failed = await call_raw(session, name, arguments, write=True)
+                        await write_gate.note(name, arguments, write_outcome(text, failed), text, attempt=attempt)
+                        output = clip(text if not failed or text else "工具返回错误（无详细信息）。")
             elif name in sparkx_names:
                 sparkx_calls += 1
                 used.append(name)
@@ -371,6 +393,11 @@ async def run_task(settings, client, *, token, messages_for, now, directory, max
                 roster = await authorized_profiles(await link.get())
                 if on_roster:
                     on_roster(roster)
+        if write_gate is not None and write_gate.profiles is not None:
+            # Filter a copy. The per-token catalog is shared by conversations.
+            write_gate.profiles = write_gate.profiles.intersection(roster or {})
+            specs = [spec for spec in specs if spec["function"]["name"] not in WRITE_TOOLS
+                     or (write_gate.profiles and spec["function"]["name"] in write_access.SCOPED_TOOLS)]
         tool_names = [spec["function"]["name"] for spec in specs]
         # A Skill is offered only when SparkX offers all of its tools to this token (e.g. market data
         # needs extra scopes); without any tools (SparkX unreachable in chat) the list stays as installed.

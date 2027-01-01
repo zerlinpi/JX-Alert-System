@@ -22,10 +22,10 @@ from jx_alert.reports import settings as lane_settings
 from jx_alert.reports import tasks
 from jx_alert.sparkx import client as sparkx_client
 from jx_alert.sparkx import skills as skill_store
-from jx_alert.sparkx import stores, write_mode
+from jx_alert.sparkx import stores, write_access, write_mode
 from jx_alert.sparkx.client import WRITE_TOOLS, SparkXError
 from jx_alert.storage.models import SyncJob
-from lane_fakes import SEND
+from lane_fakes import ROSTER, SEND
 from sparkx_fake import TOOLS, FakeSparkX, ScriptedDeepSeek, install, reply, result
 from test_bot_service import queue
 from test_skills import install_fake
@@ -214,7 +214,7 @@ def test_a_plan_turn_offers_the_write_tools_and_every_write_skill(monkeypatch, s
 def test_read_and_denied_turns_get_no_write_tools(monkeypatch, settings):
     install_fake(settings)
     install(monkeypatch, FakeSparkX(), agent)
-    for mode, rule in ((None, "你只能查询"), ("denied", "只对负责人")):
+    for mode, rule in ((None, "你只能查询"), ("denied", "没有广告写入权限")):
         client = ScriptedDeepSeek([reply("这里只能查询。")])
         answered = ask(settings, client, mode)
         assert answered["write"] == mode
@@ -250,7 +250,7 @@ class Bot:
     def __init__(self, execute=None):
         self.seen, self.execute = [], execute
 
-    def __call__(self, settings, question, *, history, roster, write=None, record=None):
+    def __call__(self, settings, question, *, history, roster, write=None, record=None, access=None, session_factory=None):
         self.seen.append((question, write))
         if write == "plan":
             return {"answer": PLAN, "provider": "deepseek", "calls": 2, "write": "plan"}
@@ -360,6 +360,110 @@ def test_an_interrupted_execute_turn_is_never_run_again(bot_settings, session_fa
         assert audit.status == "RUNNING" and audit.finished_at is None  # the console shows 「已提交，结果未知」
         assert question_job(db, "om_i2").metadata_json["write_plan"] is False
     assert "部分修改可能已经提交" in text
+
+
+def configure_access(settings, session_factory):
+    with session_factory() as db:
+        stores.record_roster(db, ROSTER, SEND)
+        db.commit()
+    stores.save(settings, {"101": {"monitored": True, "operators": [
+        {"open_id": "ou_op1", "name": "同名运营"}, {"open_id": "ou_op2", "name": "同名运营"}]}}, "0" * 64)
+    state = write_mode.save(settings, None, "0" * 64, grants={"ou_op1": ["101"], AD_LEAD: ["102"]})
+    return write_mode.save(settings, True, state["revision"])
+
+
+def test_per_person_permissions_replace_legacy_roles_and_invalidate_old_plans(bot_settings, session_factory):
+    state = configure_access(bot_settings, session_factory)
+    bot = Bot(execute=lambda record: pytest.fail("an old plan must never run"))
+    for i, sender in enumerate((LEAD, "ou_op2", AD_LEAD, "ou_op1")):
+        ask_bot(bot_settings, session_factory, bot, "@机器人 修改预算", f"om_a{i}", sender=sender)
+    assert [mode for _, mode in bot.seen] == ["denied", "denied", "plan", "plan"]
+    with session_factory() as db:
+        assert question_job(db, "om_a2").metadata_json["write_profiles"] == ["102"]
+        assert question_job(db, "om_a3").metadata_json["write_profiles"] == ["101"]
+    empty = write_mode.save(bot_settings, None, state["revision"], grants={})
+    assert empty["enabled"] and write_access.resolve(bot_settings, LEAD, ROSTER, empty) is None
+    write_mode.save(bot_settings, None, empty["revision"], grants=state["grants"])
+    ask_bot(bot_settings, session_factory, bot, "@机器人 确认执行", "om_a4", sender="ou_op1")
+    assert bot.seen[-1][1] == "plan"
+    stores.save(bot_settings, {"101": {"monitored": True, "operators": []}}, stores.load(bot_settings)["revision"])
+    ask_bot(bot_settings, session_factory, bot, "@机器人 确认执行", "om_a5", sender="ou_op1")
+    assert bot.seen[-1][1] == "denied"
+
+
+def test_write_scopes_require_tool_specific_fields_and_cover_nested_targets():
+    scope = {"101", "102"}
+    for tool in write_access.SINGLE:
+        assert write_access.covers(tool, {"profileId": "101"}, scope)
+        assert not write_access.covers(tool, {"profileId": "103"}, scope)
+        assert not write_access.covers(tool, {"profileId": "101", "items": [{"profileId": "102"}]}, scope)
+    for tool in write_access.WRAPPED:
+        assert write_access.covers(tool, {"request": {"profileId": "102"}}, scope)
+        assert not write_access.covers(tool, {"profileId": "101", "request": {"profileId": "103"}}, scope)
+    for tool in WRITE_TOOLS - write_access.SCOPED_TOOLS:
+        assert not write_access.covers(tool, {"profileId": "101"}, scope)
+    for field in ("data", "updates", "target", "campaigns"):
+        items = [{"profileId": p} for p in sorted(scope)]
+        args = {"request": {"profileIds": sorted(scope), field: items}}
+        assert write_access.covers("batch_update_ads", args, scope)
+        assert not write_access.covers("batch_update_ads", args, {"101"})
+        for bad in ({}, {"profileId": True}, {"profileId": "101", "child": [{"profileIds": ["103"]}]},
+                    {"profileId": "101", "profile_id": "103"}, {"profileId": "101", "otherProfileId": "102"}):
+            items[-1] = bad
+            assert not write_access.covers("batch_update_ads", args, scope)
+    for ids in ([], ["101", "101"], ["0101"], [True], ["*"], "101", None):
+        assert not write_access.covers("batch_update_ads", {"request": {
+            "profileIds": ids, "data": [{"profileId": "101"}]}}, scope)
+
+
+@pytest.mark.parametrize("scenario", ["valid", "nested", "revoked", "roster", "keyword_list"])
+def test_scoped_bot_write_end_to_end(monkeypatch, bot_settings, session_factory, scenario):
+    state = configure_access(bot_settings, session_factory)
+    fake = install(monkeypatch, TwoPhase(), agent)
+    request = {"profileIds": ["101"], "data": [{"profileId": "101", "campaignId": "9001", "dailyBudget": 50}]}
+    if scenario == "nested":
+        request["data"].append({"profileId": "102", "campaignId": "9002", "dailyBudget": 60})
+    if scenario == "roster":
+        fake.profiles = {}
+    name = "update_keyword_list" if scenario == "keyword_list" else "batch_update_ads"
+
+    def phase_two(messages):
+        if scenario == "revoked":
+            write_mode.save(bot_settings, None, state["revision"], grants={})
+        return reply(calls=[("batch_update_ads", {"request": {**request, "confirmToken": "tok-secret"}})])
+
+    script = [reply(PLAN), reply(calls=[(name, {"request": request})])]
+    if scenario in {"valid", "revoked"}:
+        script.append(phase_two)
+    client = ScriptedDeepSeek([*script, reply("已修改。")])
+
+    def respond(settings, question, **kwargs):
+        return bot_agent.answer_question(settings, question, client_factory=lambda _: client, **kwargs)
+
+    where = {**DM, "sender": "ou_op1"}
+    ask_bot(bot_settings, session_factory, respond, "把预算改成 50", "om_grant1", **where)
+    assert not fake.calls and "仅限这些 SparkX profileId：101。" in client.requests[0]["messages"][0]["content"]
+    ask_bot(bot_settings, session_factory, respond, "确认执行", "om_grant2", **where)
+    assert fake.calls[0][0] == "get_user_authorized_context"
+    with session_factory() as db:
+        meta = question_job(db, "om_grant2").metadata_json
+        audit = db.scalars(select(SyncJob).where(SyncJob.job_type == "sparkx_write").order_by(SyncJob.id)).all()
+        assert "tok-secret" not in str([row.metadata_json for row in audit])
+        assert meta["write_mode"] == "execute"
+        if scenario == "valid":
+            assert [row.status for row in audit] == ["PREVIEW", "EXECUTED"]
+            assert len(fake.calls) == 3 and meta["writes"] == 2
+        else:
+            assert audit[-1].status == "BLOCKED" and "已修改" not in meta["answer_text"]
+            assert len(fake.calls) == (2 if scenario == "revoked" else 1)
+
+
+def test_invalid_permission_file_never_reverts_to_legacy_leads(settings):
+    state = write_mode.save(settings, None, "0" * 64, grants={LEAD: ["101"]})
+    for grants in (None, {LEAD: ["*"]}, {LEAD: [True]}, []):
+        Path(settings.sparkx_write_file).write_text(json.dumps({**state, "version": 2, "enabled": True,
+                                                                "grants": grants}), encoding="utf-8")
+        assert not write_mode.enabled(settings)
 
 
 def test_a_failed_execute_turn_says_changes_may_have_been_made(bot_settings, session_factory):

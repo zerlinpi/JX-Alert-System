@@ -74,8 +74,16 @@ const skillsView = (disabled, latest = null) => ({
   read_tools: ["get_ads_perf", "get_entity_metadata"], write_tools: ["batch_update_ads"], source: "SparkXAI/SparkXAI-MCP",
   latest, error: null });
 // The 「广告写入」 switch and its audit log as the server answers them.
-let writeOn = false;
-const writesView = () => ({ revision: (writeOn ? "8" : "0").repeat(64), enabled: writeOn, updated_at: null,
+let writeOn = false, grants = null, conflict = false;
+const writesView = () => ({ revision: (writeOn ? "8" : grants ? "4" : "0").repeat(64), enabled: writeOn, updated_at: null,
+  permissions: {
+    configured: grants !== null, grants: grants || {}, error: null,
+    people: [{ id: "ou_boss", name: "老板", role: "总负责人", available: true },
+      { id: "ou_sales", name: "小田", role: "运营", available: true }, { id: "ou_old", name: "小李", role: "失效", available: false }],
+    stores: [{ profile_id: "100", short_name: "北星", country_label: "美国", authorized: true },
+      { profile_id: "101", short_name: "小舟", country_label: "美国", authorized: true },
+      { profile_id: "102", short_name: "旧店", country_label: "美国", authorized: false }],
+  },
   enabled_at: writeOn ? "2026-11-26T01:00:00Z" : null, error: null, leads: ["老板", "广告主管"], confirm_word: "确认执行",
   write_tools: ["batch_update_ads", "create_portfolio"], offered_write_tools: ["batch_update_ads"], max_writes: 30,
   log: [{ id: 7, at: "2026-11-26T01:05:00Z", status: "EXECUTED", status_label: "已执行", tool: "batch_update_ads", requester: "老板",
@@ -145,7 +153,10 @@ const responses = {
   "GET /console/api/sparkx": () => ({ revision: "0".repeat(64), configured: true, token_source: "console", endpoint: "https://mcp.sparkx.cn/mcp" }),
   "GET /console/api/skills": () => skillsView(disabledSkills),
   "GET /console/api/sparkx/write": () => writesView(),
-  "POST /console/api/sparkx/write": (body) => { writeOn = body.enabled; return writesView(); },
+  "POST /console/api/sparkx/write": (body) => {
+    if ("grants" in body) grants = body.grants; else writeOn = body.enabled;
+    return writesView();
+  },
   "POST /console/api/sparkx/test": () => ({ status: "OK", profile_count: 1, profiles: [{ profile_id: "101", name: "香港川页", country: "US", store_type: "seller" }] }),
   "GET /console/api/deepseek": () => ({ revision: "0".repeat(64), configured: true, models: ["deepseek-flash", "deepseek-v4-pro"],
     model: "deepseek-flash", timeout: 120, thinking: true, key_source: "console" }),
@@ -173,6 +184,7 @@ window.fetch = async (url, init = {}) => {
   const key = `${init.method || "GET"} ${url}`;
   const body = init.body ? JSON.parse(init.body) : undefined;
   requests.push({ key, headers: init.headers || {}, body });
+  if (conflict && key === "POST /console/api/sparkx/write") return { status: 409, ok: false, json: async () => ({ error: "版本冲突" }) };
   const prefix = Object.keys(prefixes).find((value) => key.startsWith(value));
   const handler = responses[key] || (prefix && prefixes[prefix]);
   if (!handler) return { status: 404, ok: false, json: async () => ({ error: "未模拟 " + key }) };
@@ -539,11 +551,53 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
     && $("skills-rows").textContent.includes("需要本系统不提供的工具：list_skills")
     && $("skills-rows").textContent.includes("当前 SparkX Token 没有提供")
     && $("skills-summary").textContent === "已安装 5 个（写入 1 个），使用中 3 个；1 个需要本系统不提供的工具，未安装"]);
+  $("goto-writes").click();
+  checks.push(["SparkX header jumps to write controls", !$("goto-writes").hidden && $("writes-title").matches(":focus")]);
   checks.push(["the write switch starts off and lists who may write", $("writes-badge").textContent === "已关闭（只读）"
-    && !$("writes-enabled").checked && $("writes-confirm-row").hidden && $("writes-facts").textContent.includes("老板、广告主管")
+    && !$("writes-enabled").checked && $("writes-enabled").disabled && $("writes-confirm-row").hidden && $("writes-scope").textContent.includes("无人可写")
     && $("writes-facts").textContent.includes("确认执行") && $("writes-facts").textContent.includes("batch_update_ads")
     && $("writes-rows").children.length === 2 && $("writes-rows").textContent.includes("已拦截，未执行")
     && $("writes-rows").textContent.includes('"confirmToken":"***"')]);
+  const person = name => [...$("grant-people").children].find(row => row.textContent.includes(name));
+  const grantStore = id => $("grant-stores").querySelector(`input[value="${id}"]`);
+  const submitGrant = () => $("grants-form").dispatchEvent(new window.Event("submit", { cancelable: true }));
+  const filter = (id, value) => { $(id).value = value; input($(id)); };
+  checks.push(["unavailable stores cannot be checked", grantStore("102").disabled]);
+  click(person("小李"));
+  checks.push(["removed operators cannot be granted any stores", grantStore("101").disabled && $("grant-select").disabled]);
+  filter("grant-find-person", "运营");
+  filter("grant-find-store", "小舟");
+  click($("grant-select"));
+  checks.push(["select only filtered authorized profiles for the selected operator", $("grant-people").children.length === 1
+    && grantStore("101").checked && !grantStore("100") && $("grant-diff").textContent.includes("小田 · 新增 小舟") && $("writes-switch").disabled]);
+  filter("grant-find-person", "");
+  click(person("老板"));
+  checks.push(["no selection crosses between people", !grantStore("101").checked && !grantStore("100").checked]);
+  grantStore("100").click();
+  click(person("小田"));
+  checks.push(["edits stay per operator", grantStore("101").checked && !grantStore("100").checked && $("grant-diff").children.length === 2]);
+  submitGrant();
+  $("grant-confirm").checked = true;
+  submitGrant();
+  checks.push(["scope cannot be changed without owner approval", !count("POST /console/api/sparkx/write")]);
+  conflict = true;
+  $("grant-password").value = "fake-owner";
+  submitGrant(); await tick();
+  checks.push(["conflict keeps draft and clears secrets", !$("grant-password").value && !$("grant-confirm").checked
+    && $("writes-error").textContent.includes("重新加载") && grantStore("101").checked && !grants]);
+  conflict = false;
+  $("grant-confirm").checked = true;
+  $("grant-password").value = "fake-owner";
+  submitGrant(); await tick();
+  const savedGrants = last("POST /console/api/sparkx/write").body;
+  checks.push(["grants saved independently under owner verification", savedGrants.password === "fake-owner"
+    && savedGrants.confirmed && savedGrants.revision === "0".repeat(64) && !("enabled" in savedGrants)
+    && JSON.stringify(grants) === JSON.stringify({ ou_boss: ["100"], ou_sales: ["101"] })
+    && !$("writes-enabled").disabled && !$("writes-enabled").checked && $("grant-changes").hidden && !$("grant-password").value]);
+  click($("grant-clear"));
+  checks.push(["explicit revoke preview", $("grant-diff").textContent.includes("小田 · 撤销 小舟") && !grantStore("101").checked]);
+  click($("grant-cancel"));
+  checks.push(["cancel restores saved grants", grantStore("101").checked && $("grant-changes").hidden]);
   $("writes-enabled").checked = true; change($("writes-enabled"));
   checks.push(["switching on asks for a confirmation first", !$("writes-confirm-row").hidden && !$("writes-confirm").checked]);
   const before = count("POST /console/api/sparkx/write");
@@ -552,10 +606,14 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
   checks.push(["without the confirmation nothing is saved", count("POST /console/api/sparkx/write") === before]);
   $("writes-confirm").checked = true;
   $("writes-form").dispatchEvent(new window.Event("submit", { cancelable: true }));
+  checks.push(["enabling requires password", count("POST /console/api/sparkx/write") === before && $("grants-editor").disabled]);
+  $("writes-password").value = "fake-owner";
+  $("writes-form").dispatchEvent(new window.Event("submit", { cancelable: true }));
   await tick();
   const writeSave = last("POST /console/api/sparkx/write");
   checks.push(["the switch is saved with its revision and the confirmation", writeSave && writeSave.body.enabled === true
-    && writeSave.body.confirmed === true && writeSave.body.revision === "0".repeat(64) && Object.keys(writeSave.body).length === 3
+    && writeSave.body.confirmed === true && writeSave.body.revision === "4".repeat(64) && writeSave.body.password === "fake-owner"
+    && !$("writes-password").value && !("grants" in writeSave.body)
     && $("writes-badge").textContent === "已开启" && $("writes-confirm-row").hidden
     && skillBox("sparkx-edit-ads").checked && skillBox("sparkx-edit-ads").disabled]);
   $("writes-enabled").checked = false; change($("writes-enabled"));
@@ -563,7 +621,37 @@ const locked = () => doc.documentElement.classList.contains("scroll-locked");
   await tick();
   const writeOff = last("POST /console/api/sparkx/write");
   checks.push(["switching off needs no confirmation", writeOff.body.enabled === false && writeOff.body.confirmed === false
-    && writeOff.body.revision === "8".repeat(64) && $("writes-badge").textContent === "已关闭（只读）"]);
+    && writeOff.body.revision === "8".repeat(64) && !("password" in writeOff.body) && $("writes-badge").textContent === "已关闭（只读）"]);
+  grants = { ou_old: ["101"], ou_sales: ["102"] };
+  click($("writes-reload")); await tick();
+  checks.push(["lost store and person are visible", !$("grant-stale").hidden && $("writes-enabled").disabled]);
+  click($("grant-clean"));
+  $("grant-confirm").checked = true;
+  $("grant-password").value = "fake-owner";
+  submitGrant(); await tick();
+  checks.push(["all stale grants revoked without turning on writing", !Object.keys(grants).length && $("writes-enabled").disabled
+    && $("grant-stale").hidden && $("grant-changes").hidden]);
+  writeOn = true;
+  grants = null;
+  click($("writes-reload")); await tick();
+  checks.push(["legacy installation explicitly explains cutover", $("writes-scope").textContent.includes("旧规则")
+    && $("writes-facts").textContent.includes("老板、广告主管") && $("writes-facts").textContent.includes("禁止写入词库")
+    && $("writes-facts").textContent.includes("1 个 · batch_update_ads")]);
+  writeOn = false;
+  grants = { ou_one: ["100"] };
+  responses["GET /console/api/sparkx/write"] = () => {
+    const data = writesView();
+    data.permissions.people = ["ou_one", "ou_two"].map(id => ({ id, name: "小张", role: "运营", available: true }));
+    return data;
+  };
+  click($("writes-reload")); await tick();
+  checks.push(["same names stay distinct", $("grant-people").textContent.includes("小张（ou_one）")
+    && $("grant-people").textContent.includes("小张（ou_two）") && grantStore("100").checked]);
+  click(person("ou_two"));
+  checks.push(["same name does not share the grant", !grantStore("100").checked]);
+  grants = {};
+  responses["GET /console/api/sparkx/write"] = () => writesView();
+  click($("writes-reload")); await tick();
   const weeklySkill = skillBox("sparkx-weekly-ads-report");
   weeklySkill.checked = false; change(weeklySkill);
   await tick();

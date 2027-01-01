@@ -5,7 +5,7 @@ an MCP agent does: it receives the tools exactly as the server lists them (name,
 description, input schema) and their results unmodified. A read tool is offered
 only when it is in READ_TOOLS *and* SparkX marks it readOnlyHint=true. The write
 tools in WRITE_TOOLS are offered only in write mode (the owner's 「广告写入」 switch,
-a 负责人 in the Feishu bot), and every write call passes the confirmation gate of
+an authorized Feishu sender), and every write call passes the confirmation gate of
 ai.agent; any other tool is never offered. Failures carry a bounded code; the
 token never leaves this module.
 """
@@ -27,7 +27,7 @@ READ_TOOLS = frozenset({"get_user_authorized_context", "get_ads_perf", "get_enti
                         "get_peer_benchmark", "get_ads_report", "get_aba_search_term_rank"})
 # Owner decision (Nov 2026): the ad-changing tools of the official write Skills (edit ads, create
 # campaigns, managed groups, keyword lists). Offered only in write mode — the owner's 「广告写入」
-# switch is on and a 负责人 asks the Feishu bot — and every call goes through the confirmation gate
+# switch is on and an authorized sender asks the bot — and every call goes through the confirmation gate
 # of ai.agent. Scheduled lanes never get them. SparkX's skill-platform tools are never offered.
 WRITE_TOOLS = frozenset({"batch_update_ads", "create_portfolio", "create_sp_sb_campaign", "create_sd_campaign",
                          "create_sp_ad_group", "create_sb_ad_group", "create_sd_ad_group", "create_sd_ai_managed_group",

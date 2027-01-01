@@ -5,8 +5,8 @@ The event callback only persists the validated envelope (SyncJob
 original message through the outbox. No model or SparkX request runs inside
 the event callback. Answered turns keep their text so follow-ups have context.
 
-Ad changes (owner decision, Nov 2026): with the 「广告写入」 switch on, a question
-from a 负责人 runs in write mode. The worker, never the model, decides the turn:
+Ad changes: with the 「广告写入」 switch on, an authorized sender may modify ads
+within the granted stores. The worker, never the model, decides the turn:
 "plan" (writes blocked; the answer lists the change and asks for 「确认执行」) or
 "execute" (the requester's message is exactly 「确认执行」 and their previous turn
 in this conversation was such a plan, at most CONFIRM_WINDOW old). An execute
@@ -25,7 +25,7 @@ from sqlalchemy import func, select
 from jx_alert.notifications.cards import simple_card
 from jx_alert.notifications.outbox import QUESTION_REPLY_PREFIX, enqueue_notification
 from jx_alert.notifications.routing import OPEN_ID, load_routing, report_group_delivery
-from jx_alert.sparkx import write_mode
+from jx_alert.sparkx import write_access, write_mode
 from jx_alert.storage.job_lock import JobAlreadyRunning, database_job_lock
 from jx_alert.storage.models import SyncJob
 
@@ -237,15 +237,6 @@ def history(db, meta, job_id, now):
 
 # ---------------------------------------------------------------- write mode
 
-def write_leads(settings):
-    """{open_id: name} of the people who may change ads through the bot: every 总负责人 and
-    广告负责人 chosen in the console (owner decision, Nov 2026)."""
-    from jx_alert.reports.recipients import ad_leads, company_leads
-
-    routing = load_routing(settings.feishu_routing_file)
-    return {person["open_id"]: person["name"] for person in (*company_leads(settings, routing), *ad_leads(routing))}
-
-
 def previous_turn(db, meta, job_id):
     """The latest earlier question of the same conversation, whatever became of it, or None."""
     rows = db.scalars(select(SyncJob).where(
@@ -255,27 +246,28 @@ def previous_turn(db, meta, job_id):
     return next((row for row in rows if _conversation(row.metadata_json or {}) == _conversation(meta)), None)
 
 
-def write_turn(settings, db, meta, job_id, now):
-    """(mode, requester name). Mode: None (writes off), "denied" (not a 负责人), "plan", or "execute":
-    the message is exactly 「确认执行」 and the requester's previous turn here was a plan."""
-    if not write_mode.enabled(settings):
-        return None, None
+def write_turn(settings, db, meta, job_id, now, roster):
+    """Bind a confirmation to the same sender, conversation and permission revision."""
     try:
-        allowed = write_leads(settings)
+        state = write_mode.load(settings)
+        if not state["enabled"]:
+            return None, None
+        access = write_access.resolve(settings, meta.get("sender_id"), roster, state)
     except (OSError, RuntimeError, ValueError):
         return "denied", None
-    name = allowed.get(meta.get("sender_id"))
-    if name is None:
+    if access is None:
         return "denied", None
     if not write_mode.confirms(meta.get("question")):
-        return "plan", name
+        return "plan", access
     last = previous_turn(db, meta, job_id)
     item = (last.metadata_json or {}) if last is not None else {}
     if (last is not None and last.status == "SUCCEEDED" and item.get("write_plan") is True
+            and item.get("write_revision") == access.revision
+            and item.get("write_profiles") == (sorted(access.profiles) if access.profiles is not None else None)
             and item.get("sender_id") == meta.get("sender_id") and last.finished_at is not None
             and timedelta(0) <= now.replace(tzinfo=None) - last.finished_at <= CONFIRM_WINDOW):
-        return "execute", name
-    return "plan", name
+        return "execute", access
+    return "plan", access
 
 
 def write_recorder(session_factory, meta, job_id):
@@ -399,8 +391,10 @@ def process_one_question(settings, session_factory, engine, *, answer=None):
             # An execute turn never runs twice: some of its changes may already have been made.
             interrupted = meta.get("write_mode") == "execute"
             if not interrupted:
-                mode, requester = write_turn(settings, db, meta, job_id, now)
-                meta = {**meta, "write_mode": mode, "requester": requester}
+                mode, access = write_turn(settings, db, meta, job_id, now, roster)
+                meta = {**meta, "write_mode": mode, "requester": access.name if access else None,
+                        "write_revision": access.revision if access else None,
+                        "write_profiles": sorted(access.profiles) if access and access.profiles is not None else None}
                 job.metadata_json = meta
                 db.commit()
         if interrupted:
@@ -413,8 +407,9 @@ def process_one_question(settings, session_factory, engine, *, answer=None):
         # After a failed execute turn the reader must know that changes may have been made.
         unsure = "\n\n" + UNSURE_WRITE if mode == "execute" else ""
         try:
+            options = {"access": access, "session_factory": session_factory} if access else {}
             result = (answer or answer_question)(settings, meta["question"], history=turns, roster=roster,
-                                                 write=mode, record=record)
+                                                 write=mode, record=record, **options)
         except DeepSeekError as exc:
             text, provider = f"暂时无法回答：{exc}{unsure}", "deepseek_unavailable"
             cards = [simple_card(TITLE, text)]

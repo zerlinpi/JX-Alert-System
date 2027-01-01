@@ -70,6 +70,7 @@ SOFTWARE.
     <header class="topbar">
       <div class="topbar-title"><h1 id="page-title" tabindex="-1">概览</h1><p id="page-subtitle" class="muted"></p></div>
       <div class="topbar-actions" id="page-actions">
+        <button type="button" class="button secondary" data-for="sparkx" id="goto-writes" hidden>广告写入权限</button>
         <button type="button" class="button secondary" data-for="overview" data-refresh="overview"><svg class="nav-icon i-ArrowPath" aria-hidden="true" viewBox="0 0 24 24"><path d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99"/></svg>刷新</button>
         <button type="button" class="button primary" data-for="stores" id="refresh-roster"><svg class="nav-icon i-ArrowPath" aria-hidden="true" viewBox="0 0 24 24"><path d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99"/></svg>从 SparkX 刷新店铺</button>
         <button type="button" class="button secondary" data-for="deliveries" data-refresh="deliveries"><svg class="nav-icon i-ArrowPath" aria-hidden="true" viewBox="0 0 24 24"><path d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0 3.181 3.183a8.25 8.25 0 0 0 13.803-3.7M4.031 9.865a8.25 8.25 0 0 1 13.803-3.7l3.181 3.182m0-4.991v4.99"/></svg>刷新</button>
@@ -271,7 +272,7 @@ SOFTWARE.
 
       <!-- ============================================================ SparkX MCP -->
       <section data-panel="sparkx" hidden data-title="SparkX MCP"
-               data-subtitle="DeepSeek 通过 SparkX AI MCP 读取广告数据，并按 SparkX 官方 Skills 的方法查询和分析。默认只读；开启「广告写入」后，负责人可以在飞书里确认修改广告。">
+               data-subtitle="DeepSeek 通过 SparkX AI MCP 查询和分析广告。广告修改需单独授权到人和店铺。">
         <div id="sparkx-status" class="notice" role="status" hidden></div>
         <div class="grid-2">
           <section class="panel" aria-labelledby="sparkx-conn-title">
@@ -322,31 +323,74 @@ SOFTWARE.
             <tbody id="skills-rows"></tbody></table></div></fieldset>
         </section>
         <section class="panel" aria-labelledby="writes-title">
-          <div class="panel-head"><div><h2 id="writes-title">广告写入</h2>
-            <p class="muted">开启后，负责人（总负责人、广告负责人）可以在飞书里让 DeepSeek 按 SparkX 官方写入 Skill 修改广告（出价、预算、状态、否定词、托管组、新建活动等）。
-              每次修改先列出计划，负责人回复「确认执行」后才执行；定时通知、预览和测试发送始终只读。</p></div>
+          <div class="panel-head"><div><h2 id="writes-title" tabindex="-1">广告写入</h2>
+            <p class="muted">先为每个人勾选可修改的店铺并保存，再开启总开关。监控和通知设置不授予写入权限。</p></div>
             <span class="badge" id="writes-badge"></span></div>
-          <div class="panel-body">
-            <dl class="facts" id="writes-facts"></dl>
-            <form id="writes-form" class="stack">
-              <label class="switch"><input type="checkbox" id="writes-enabled" role="switch"><span class="switch-track" aria-hidden="true"></span>
-                <span class="switch-text">允许负责人通过飞书机器人修改广告</span></label>
-              <label class="check" id="writes-confirm-row" hidden><input type="checkbox" id="writes-confirm">
-                <span>我已了解：负责人回复「确认执行」后，修改直接作用于线上广告，部分操作（例如删除托管组）无法撤销。</span></label>
-              <div class="actions-end"><button type="submit" class="button primary" id="writes-save">保存</button></div>
+          <div class="panel-body write-access">
+            <div class="write-bar"><span id="writes-scope" class="muted" aria-live="polite">正在读取写入权限…</span>
+              <button type="button" id="writes-reload" class="button secondary small">重新加载</button></div>
+            <p id="writes-error" role="alert" hidden></p>
+            <form id="writes-form" autocomplete="off">
+              <fieldset id="writes-switch" disabled>
+                <legend class="sr-only">广告写入总开关</legend>
+                <div class="write-bar">
+                  <label class="switch"><input type="checkbox" id="writes-enabled" role="switch"><span class="switch-track" aria-hidden="true"></span>
+                    <span class="switch-text">允许通过飞书机器人修改广告</span></label>
+                  <button type="submit" class="button primary small" id="writes-save" disabled>保存开关</button>
+                </div>
+                <div id="writes-confirm-row" class="write-approval" hidden>
+                  <label class="check"><input type="checkbox" id="writes-confirm">
+                    <span>我已了解，获授权人员回复「确认执行」后会修改线上广告，部分操作无法撤销。</span></label>
+                  <label class="field"><span>所有者口令</span><input type="password" id="writes-password" autocomplete="off" maxlength="1024"></label>
+                </div>
+              </fieldset>
             </form>
+            <form id="grants-form" autocomplete="off">
+              <fieldset class="stack" id="grants-editor" disabled>
+                <legend class="sr-only">人员与店铺写入权限</legend>
+                <div class="grant-grid">
+                  <div class="grant-pane">
+                    <div class="write-bar"><strong>人员</strong><span class="hint" id="grant-people-count"></span></div>
+                    <input type="search" id="grant-find-person" aria-label="搜索人员" placeholder="搜索姓名、角色">
+                    <div id="grant-people" class="grant-list" role="group" aria-label="选择人员"></div>
+                  </div>
+                  <div class="grant-pane">
+                    <div class="write-bar"><strong id="grant-title">可修改的店铺</strong>
+                      <button type="button" id="grant-clear" class="button ghost small danger-text">撤销此人全部权限</button></div>
+                    <div class="grant-tools">
+                      <input type="search" id="grant-find-store" aria-label="搜索店铺" placeholder="搜索店铺、站点">
+                      <button type="button" id="grant-select" class="button secondary small">全选筛选结果</button>
+                    </div>
+                    <div id="grant-stores" class="grant-list" role="group" aria-labelledby="grant-title"></div>
+                  </div>
+                </div>
+                <div class="write-bar" id="grant-stale" hidden><span></span>
+                  <button type="button" id="grant-clean" class="button secondary small">清理失效授权</button></div>
+                <div id="grant-changes" hidden>
+                  <div class="write-bar"><strong id="grant-delta" aria-live="polite"></strong>
+                    <button type="button" class="button secondary small" id="grant-cancel">取消更改</button></div>
+                  <ul id="grant-diff"></ul>
+                  <div class="write-approval">
+                    <label class="check"><input type="checkbox" id="grant-confirm"><span id="grant-confirm-copy"></span></label>
+                    <label class="field"><span>所有者口令</span><input type="password" id="grant-password" autocomplete="off" maxlength="1024"></label>
+                    <button type="submit" class="button primary" id="grant-save">保存权限</button>
+                  </div>
+                </div>
+              </fieldset>
+            </form>
+            <details class="write-help"><summary>执行规则与可用工具</summary><dl class="facts" id="writes-facts"></dl></details>
           </div>
         </section>
         <section class="panel" aria-labelledby="writes-log-title">
           <div class="panel-head"><div><h2 id="writes-log-title">写入记录</h2>
             <p class="muted">最近 30 次写入调用，包括被拦截的。「已提交，结果未知」表示调用已经发出但没有收到结果，请到 SparkX 或亚马逊广告后台核对。</p></div></div>
-          <div class="table-scroll"><table class="write-log"><thead><tr><th scope="col">时间</th><th scope="col">负责人</th><th scope="col">工具</th>
+          <div class="table-scroll"><table class="write-log"><thead><tr><th scope="col">时间</th><th scope="col">操作人</th><th scope="col">工具</th>
             <th scope="col">结果</th><th scope="col">请求</th><th scope="col">SparkX 返回</th></tr></thead>
             <tbody id="writes-rows"></tbody></table></div>
         </section>
         <section class="panel" aria-labelledby="tools-title">
           <div class="panel-head"><div><h2 id="tools-title">提供给 DeepSeek 的工具</h2>
-            <p class="muted">只有 SparkX 标记为只读、且在白名单内的工具会提供给 DeepSeek；写入工具只在「广告写入」开启后提供给负责人的飞书对话。工具说明和返回结果与 SparkX 原样一致。</p></div></div>
+            <p class="muted">查询工具仅限 SparkX 标记为只读的白名单工具。写入工具只在「广告写入」开启后提供给获授权人员。</p></div></div>
           <div class="panel-body"><div class="chips" id="tool-chips"></div></div>
         </section>
         <section class="panel" id="sparkx-profiles-panel" hidden aria-labelledby="profiles-title">
@@ -392,7 +436,7 @@ SOFTWARE.
                 <li>机器人开始回答时，会先在你的消息上点一个「OK」。</li>
                 <li>同一段对话会记住最近 6 轮（60 分钟内），可以直接追问「那上周呢」。</li>
                 <li>群内只回复通知群；私聊限负责人、运营和通知群成员。</li>
-                <li>默认只能查询。在「SparkX MCP → 广告写入」开启后，负责人可以让机器人修改广告：机器人先列出修改计划，回复「确认执行」后才执行。</li>
+                <li>默认只能查询。在「SparkX MCP → 广告写入」授权并开启后，获授权人员可要求机器人修改指定店铺的广告，核对计划并回复「确认执行」后才执行。</li>
               </ul>
             </div>
           </section>

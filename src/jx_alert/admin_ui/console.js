@@ -1138,30 +1138,184 @@
       $("tool-chips").replaceChildren(...(data.read_tools || []).map((name) => el("span", name, "chip mono")));
     }
 
+    // Both saves use the same server revision. A pending edit freezes the other form.
+    let grants, currentPerson, storeCatalog, savedGrantCount, grantsDirty, staleCount, writesBusy = false;
+    function clearWriteSecrets() {
+      for (const prefix of ["writes", "grant"]) {
+        $(prefix + "-password").value = "";
+        $(prefix + "-confirm").checked = false;
+      }
+    }
+
+    function switchDirty() {
+      return state.writes && $("writes-enabled").checked !== state.writes.enabled;
+    }
+
+    function writeControls() {
+      const data = state.writes, perms = data?.permissions;
+      const blocked = writesBusy || !data?.revision || data.error;
+      $("writes-switch").disabled = Boolean(blocked || grantsDirty);
+      $("writes-enabled").disabled = !data?.enabled && (!savedGrantCount || Boolean(perms?.error) || staleCount > 0);
+      $("writes-save").disabled = !switchDirty();
+      $("writes-confirm-row").hidden = !switchDirty() || !$("writes-enabled").checked;
+      $("grants-editor").disabled = Boolean(blocked || switchDirty() || !perms || perms.error);
+      $("grant-save").disabled = !grantsDirty || Boolean(staleCount);
+      $("writes-reload").disabled = writesBusy;
+    }
+
+    function matches(filter, ...parts) {
+      return parts.join(" ").toLowerCase().includes($(filter).value.trim().toLowerCase());
+    }
+
+    function renderPeople() {
+      const people = state.writes.permissions.people.filter(p => matches("grant-find-person", p.name, p.role, p.id));
+      if (!people.includes(currentPerson)) currentPerson = people[0];
+      $("grant-people-count").textContent = `${people.length} 人`;
+      const buttons = people.map(person => {
+        const button = el("button"), label = el("span", person.name);
+        button.type = "button";
+        button.setAttribute("aria-pressed", String(person === currentPerson));
+        label.append(el("span", person.available ? person.role : "人员已失效", "hint"));
+        button.append(label, el("span", `${grants.get(person.id).size} 店`, "grant-total"));
+        button.addEventListener("click", () => {
+          currentPerson = person;
+          $("grant-find-store").value = "";
+          $("grant-stores").scrollTop = 0;
+          for (const other of $("grant-people").children) other.setAttribute("aria-pressed", String(other === button));
+          renderGrantStores();
+        });
+        return button;
+      });
+      $("grant-people").replaceChildren(...buttons);
+      if (!people.length) $("grant-people").append(el("p", state.writes.permissions.people.length
+        ? "没有匹配的负责人或运营" : "请先在「店铺与运营」指定运营，或在「通知与报告」选择负责人。", "muted"));
+    }
+
+    function grantStores() {
+      return [...storeCatalog.values()].filter(s => matches("grant-find-store", s.short_name, s.country_label, s.profile_id));
+    }
+
+    function renderGrantStores() {
+      const selected = currentPerson && grants.get(currentPerson.id);
+      const stores = currentPerson ? grantStores() : [];
+      $("grant-title").textContent = currentPerson ? `${currentPerson.name} · 已选 ${selected.size} 店` : "可修改的店铺";
+      $("grant-clear").disabled = !selected?.size;
+      const count = stores.filter(s => s.authorized && !selected.has(s.profile_id)).length;
+      $("grant-select").disabled = !currentPerson?.available || !count;
+      $("grant-select").textContent = count ? `全选结果（+${count}）` : "全选结果";
+      const list = $("grant-stores");
+      list.replaceChildren(...stores.map(store => {
+        const label = el("label"), box = el("input"), name = el("span", store.short_name);
+        box.type = "checkbox";
+        box.value = store.profile_id;
+        box.checked = selected.has(store.profile_id);
+        box.disabled = !box.checked && (!currentPerson.available || !store.authorized);
+        const site = store.authorized ? store.country_label : "授权已失效";
+        name.append(el("span", `${site} · ${store.profile_id}`, "hint"));
+        label.append(box, name);
+        return label;
+      }));
+      if (!stores.length) list.append(el("p", !currentPerson ? "请先选择人员" :
+        storeCatalog.size ? "没有匹配的店铺" : "请先在「店铺与运营」刷新店铺清单。", "muted"));
+    }
+
+    function updateGrants() {
+      const p = state.writes.permissions, changes = [];
+      const describe = ids => ids.map(id => storeCatalog.get(id)?.short_name || id).join("、");
+      let added = 0, revoked = 0;
+      staleCount = 0;
+      for (const person of p.people) {
+        const before = new Set(p.grants[person.id] || []), after = grants.get(person.id);
+        const plus = [...after].filter(id => !before.has(id)), minus = [...before].filter(id => !after.has(id));
+        staleCount += [...after].filter(id => !person.available || !storeCatalog.get(id)?.authorized).length;
+        added += plus.length;
+        revoked += minus.length;
+        if (plus.length) changes.push(el("li", `${person.name} · 新增 ${describe(plus)}`));
+        if (minus.length) changes.push(el("li", `${person.name} · 撤销 ${describe(minus)}`, "danger-text"));
+      }
+      grantsDirty = Boolean(changes.length);
+      $("grant-delta").textContent = `待保存 · 新增 ${added} 项，撤销 ${revoked} 项`;
+      $("grant-diff").replaceChildren(...changes);
+      $("grant-stale").hidden = !staleCount;
+      $("grant-stale").querySelector("span").textContent = `有 ${staleCount} 项授权已失效，请先清理再保存。`;
+      $("grant-changes").hidden = !grantsDirty;
+      const empty = ![...grants.values()].some(ids => ids.size);
+      $("grant-confirm-copy").textContent = empty ? "确认撤销全部权限，所有人仅可查询。" :
+        !p.configured && state.writes.enabled ? "确认替换旧规则，未勾选的负责人也将失去写入权限。" :
+        "确认仅允许清单内的人员修改所选店铺，新店需另行授权。";
+      clearWriteSecrets();
+      writeControls();
+      renderPeople();
+      renderGrantStores();
+    }
+
+    function distinguish(rows, label, id) {
+      const unique = new Set(), repeated = new Set();
+      for (const item of rows) {
+        if (unique.has(item[label])) repeated.add(item[label]);
+        unique.add(item[label]);
+      }
+      return rows.map(item => repeated.has(item[label])
+        ? { ...item, [label]: `${item[label]}（${item[id].slice(-6)}）` } : item);
+    }
+
     function renderWrites(data) {
       state.writes = data;
+      const p = { ...(data.permissions || { people: [], stores: [], grants: {}, error: "权限清单暂不可用。" }) };
+      p.people = distinguish(p.people.map(person => (!person.name || person.name === person.id)
+        ? { ...person, name: `未命名成员（${person.id.slice(-6)}）` } : person), "name", "id");
+      p.stores = distinguish(p.stores, "short_name", "profile_id");
+      data.permissions = p;
+      storeCatalog = new Map(p.stores.map(store => [store.profile_id, store]));
+      grants = new Map(p.people.map(person => [person.id, new Set(p.grants[person.id] || [])]));
+      currentPerson = p.people.find(person => person.id === currentPerson?.id);
+      const assigned = p.people.filter(person => person.available && [...grants.get(person.id)].some(id => storeCatalog.get(id)?.authorized));
+      savedGrantCount = assigned.length;
+      const oldMode = data.enabled && !p.configured;
+      notice("writes-error", data.error || p.error, "error");
+      $("writes-scope").textContent = oldMode ? "沿用旧规则，负责人可修改全部店铺。保存后仅按清单授权。" :
+        savedGrantCount ? `已授权 ${savedGrantCount} 人 · ${data.enabled ? "已生效" : "总开关关闭中"}` :
+        "当前无人可写。请至少保存一位人员和一家有效店铺。";
       setBadge($("writes-badge"), data.enabled ? { text: "已开启", tone: "warn" } : { text: "已关闭（只读）", tone: "" });
       const offered = data.offered_write_tools;
       const entries = [
         ["状态", data.enabled ? "已开启" + (data.enabled_at ? `（${formatTime(data.enabled_at)} 起）` : "") : "已关闭：DeepSeek 只能查询"],
-        ["可以修改的人", data.leads && data.leads.length ? data.leads.join("、") : "未设置负责人（在「通知与报告 → 负责人」选择）"],
-        ["确认方式", `机器人列出修改计划后，同一位负责人在 30 分钟内回复「${data.confirm_word || "确认执行"}」`],
-        ["本 Token 的写入工具", offered === null || offered === undefined ? "暂时无法向 SparkX 查询"
-          : offered.length ? offered.join("、") : "SparkX 没有为这个 Token 提供写入工具"],
+        ["授权人员", (oldMode ? data.leads || [] : assigned.map(person => person.name)).join("、") || "暂无"],
+        ["确认方式", `发起人核对计划后，30 分钟内在同一会话回复「${data.confirm_word || "确认执行"}」。通知、预览和测试始终只读。`],
+        ["可用写入工具", offered === null || offered === undefined ? "暂时无法向 SparkX 查询"
+          : offered.length ? `${offered.length} 个 · ${offered.join("、")}` : "当前没有可用的写入工具"],
+        ["共享词库", "无法核实共享词库关联的全部店铺，按店铺授权时禁止写入词库。"],
         ["单次上限", `每次确认最多 ${data.max_writes || 30} 次写入调用`]];
       if (data.error) entries.push(["读取结果", data.error]);
       facts("writes-facts", entries);
       $("writes-enabled").checked = Boolean(data.enabled);
-      $("writes-confirm").checked = false;
-      $("writes-confirm-row").hidden = true;
+      updateGrants();
       fill("writes-rows", (data.log || []).map((item) => row([formatTime(item.at), item.requester || "—", item.tool,
         badge(writeLabel(item.status)), el("span", item.request || "—", "payload"), el("span", item.result || "—", "payload")])),
         "还没有写入记录。", 6);
     }
 
-    async function loadWrites() {
-      const data = await guarded(() => api("/console/api/sparkx/write"));
-      if (data) renderWrites(data);
+    async function writeRequest(body) {
+      if (writesBusy) return;
+      writesBusy = true;
+      clearWriteSecrets();
+      writeControls();
+      try {
+        const data = await api("/console/api/sparkx/write", body && { method: "POST", body });
+        renderWrites(data);
+        state.overview = null;
+        return true;
+      } catch (error) {
+        notice("writes-error", error.status === 409 ? "设置已更新。请先核对草稿，再重新加载最新权限。" : error.message, "error");
+      } finally {
+        writesBusy = false;
+        writeControls();
+      }
+      return false;
+    }
+
+    function loadWrites() {
+      if (!grantsDirty && !switchDirty()) return writeRequest();
     }
 
     function withSkillControls(message, action) {
@@ -1295,7 +1449,7 @@
     const sidebar = $("sidebar"), fold = $("fold-nav"), menu = $("menu-dialog"), query = $("menu-query");
     const shortcuts = { overview: "首页 计划 调度", stores: "运营 负责人 映射 站点",
       notifications: "飞书 时间 日报 复盘 监控 预览 接收人 群聊", deliveries: "飞书 记录 送达 下载 Excel 存档",
-      sparkx: "技能 Skills Token 工具 广告写入", deepseek: "模型 密钥 私聊 问答 飞书" };
+      sparkx: "技能 Skills Token 工具 广告写入 店铺权限 人员授权", deepseek: "模型 密钥 私聊 问答 飞书" };
     const pages = [...sidebar.querySelectorAll("[data-view]")];
     const results = $("menu-results");
 
@@ -1385,6 +1539,7 @@
 
     function show(view) {
       if (!Object.hasOwn(loaders, view)) return;
+      if (state.view === "sparkx" && view !== "sparkx") clearWriteSecrets();
       if (state.view !== view) scrollToTop();  // a new page starts at its top, not at the old scroll position
       state.view = view;
       win.history.replaceState({ ...win.history.state, jxView: view }, "");
@@ -1591,27 +1746,83 @@
       const box = event.target.closest("input[data-skill]");
       if (box) saveSkillChoice(box);
     });
+    $("goto-writes").addEventListener("click", () => {
+      $("writes-title").focus({ preventScroll: true });
+      $("writes-title").scrollIntoView?.({ block: "start" });
+    });
+    $("writes-reload").addEventListener("click", () => {
+      if ((grantsDirty || switchDirty()) && !win.confirm("放弃未保存的更改，重新加载最新权限？")) return;
+      writeRequest();
+    });
+    $("grant-find-person").addEventListener("input", () => {
+      renderPeople();
+      renderGrantStores();
+    });
+    $("grant-find-store").addEventListener("input", renderGrantStores);
+    for (const id of ["grant-find-person", "grant-find-store"]) {
+      $(id).addEventListener("keydown", event => { if (event.key === "Enter") event.preventDefault(); });
+    }
+    $("grant-stores").addEventListener("change", event => {
+      const box = event.target;
+      if (!currentPerson || box.disabled || box.type !== "checkbox") return;
+      const selected = grants.get(currentPerson.id);
+      if (box.checked) selected.add(box.value); else selected.delete(box.value);
+      const top = $("grant-stores").scrollTop;
+      updateGrants();
+      [...$("grant-stores").querySelectorAll("input")].find(input => input.value === box.value)?.focus({ preventScroll: true });
+      $("grant-stores").scrollTop = top;
+    });
+    $("grant-select").addEventListener("click", () => {
+      if (!currentPerson?.available) return;
+      for (const store of grantStores()) {
+        if (store.authorized) grants.get(currentPerson.id).add(store.profile_id);
+      }
+      updateGrants();
+    });
+    $("grant-clear").addEventListener("click", () => {
+      grants.get(currentPerson.id).clear();
+      updateGrants();
+    });
+    $("grant-clean").addEventListener("click", () => {
+      for (const p of state.writes.permissions.people) {
+        const selected = grants.get(p.id);
+        for (const id of selected) {
+          if (!p.available || !storeCatalog.get(id)?.authorized) selected.delete(id);
+        }
+      }
+      updateGrants();
+    });
+    $("grant-cancel").addEventListener("click", () => renderWrites(state.writes));
+    $("grants-form").addEventListener("submit", async event => {
+      event.preventDefault();
+      if (!grantsDirty || staleCount || $("grants-editor").disabled) return;
+      if (!$("grant-confirm").checked) { toast("请先核对并勾选确认。", "warn"); return; }
+      if (!$("grant-password").value) { $("grant-password").focus(); toast("请输入所有者口令。", "warn"); return; }
+      const entries = [...grants].filter(([, ids]) => ids.size).map(([uid, ids]) => [uid, [...ids]]);
+      if (await writeRequest({ revision: state.writes.revision, grants: Object.fromEntries(entries),
+                               confirmed: true, password: $("grant-password").value })) {
+        toast(entries.length ? "人员和店铺权限已保存。" : "已撤销全部广告写入权限。");
+        await skillsRequest;
+        await withSkillControls("正在读取技能状态…", async () => renderSkills(await api("/console/api/skills")));
+      }
+    });
     $("writes-enabled").addEventListener("change", () => {
-      const turningOn = $("writes-enabled").checked && !(state.writes && state.writes.enabled);
-      $("writes-confirm-row").hidden = !turningOn;
-      if (!turningOn) $("writes-confirm").checked = false;
+      clearWriteSecrets();
+      writeControls();
     });
     $("writes-form").addEventListener("submit", async (event) => {
       event.preventDefault();
-      if (!state.writes) return;
+      if (!state.writes || $("writes-switch").disabled || $("writes-enabled").disabled) return;
       const enabled = $("writes-enabled").checked;
       if (enabled === Boolean(state.writes.enabled)) { toast("没有改动。", "warn"); return; }
       if (enabled && !$("writes-confirm").checked) { toast("开启前请先勾选确认。", "warn"); return; }
       const body = { enabled, revision: state.writes.revision, confirmed: enabled && $("writes-confirm").checked };
-      const data = await guarded(() => api("/console/api/sparkx/write", { method: "POST", body }), event.submitter || null);
-      if (!data) {
-        $("writes-enabled").checked = Boolean(state.writes.enabled);
-        $("writes-confirm-row").hidden = true;
-        return;
+      if (enabled) {
+        if (!$("writes-password").value) { $("writes-password").focus(); toast("请输入所有者口令。", "warn"); return; }
+        body.password = $("writes-password").value;
       }
-      renderWrites(data);
-      state.overview = null;
-      toast(enabled ? "广告写入已开启：负责人在飞书回复「确认执行」后才会修改。" : "广告写入已关闭，DeepSeek 只能查询。");
+      if (!await writeRequest(body)) return;
+      toast(enabled ? "广告写入已开启，仅已授权人员可确认修改。" : "广告写入已关闭，DeepSeek 只能查询。");
       await skillsRequest;
       await withSkillControls("正在读取技能状态…", async () => renderSkills(await api("/console/api/skills")));
     });

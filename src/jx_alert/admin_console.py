@@ -47,7 +47,7 @@ from jx_alert.sparkx import credentials as sparkx_credentials
 from jx_alert.ai.agent import MAX_WRITES
 from jx_alert.sparkx import skills as skill_store
 from jx_alert.sparkx import stores as directory_module
-from jx_alert.sparkx import write_mode
+from jx_alert.sparkx import write_access, write_mode
 from jx_alert.sparkx.client import READ_TOOLS, WRITE_TOOLS, SparkXError, fetch_roster, offered_tool_names
 from jx_alert.storage.db import SessionLocal
 from jx_alert.storage.models import SyncJob
@@ -735,10 +735,22 @@ class OwnerConsole:
         return names
 
     def _skills(self, check=False):
-        view = skill_store.status(self.settings, check=check, offered=self._offered(refresh=check),
-                                  write_on=write_mode.enabled(self.settings))
-        return {**view, "read_tools": sorted(READ_TOOLS), "write_tools": sorted(WRITE_TOOLS),
+        try:
+            state = write_mode.load(self.settings)
+        except write_mode.WriteModeError:
+            state = {"enabled": False}
+        tools = self._write_tools(state)
+        offered = self._offered(refresh=check)
+        if offered is not None:
+            offered = set(offered) - (WRITE_TOOLS - tools)
+        view = skill_store.status(self.settings, check=check, offered=offered,
+                                  write_on=state["enabled"] and bool(state.get("grants", True)))
+        return {**view, "read_tools": sorted(READ_TOOLS), "write_tools": sorted(tools),
                 "source": skill_store.REPOSITORY}
+
+    @staticmethod
+    def _write_tools(state):
+        return WRITE_TOOLS if state["enabled"] and "grants" not in state else write_access.SCOPED_TOOLS
 
     # ------------------------------------------------------------ ad writes (owner decision, Nov 2026)
 
@@ -756,6 +768,24 @@ class OwnerConsole:
                            "result": str(meta.get("result") or "")[:600]})
         return result
 
+    def _permissions(self, state):
+        grants = state.get("grants", {})
+        error = None
+        try:
+            people = write_access.candidates(self.settings, directory_module.load(self.settings))
+            rows = self._stores()["rows"]
+        except (OSError, ValueError, RuntimeError):
+            people, rows = {}, []
+            error = "人员或店铺目录不可用，请刷新后重试。"
+        stores = {row["profile_id"]: {k: row[k] for k in ("profile_id", "short_name", "country_label", "authorized")}
+                  for row in rows}
+        for uid, ids in grants.items():
+            people.setdefault(uid, {"id": uid, "name": "已移除人员 · " + uid[-6:], "role": "已失效", "available": False})
+            for pid in ids:
+                stores.setdefault(pid, {"profile_id": pid, "short_name": pid, "country_label": "", "authorized": False})
+        return {"configured": "grants" in state, "grants": grants, "people": list(people.values()),
+                "stores": list(stores.values()), "error": error}
+
     def _writes(self):
         try:
             state = write_mode.load(self.settings)
@@ -770,22 +800,49 @@ class OwnerConsole:
         offered = self._offered()
         with self.session_factory() as db:
             log = self._write_log(db)
-        return {**state, "error": error, "leads": list(dict.fromkeys(people)), "confirm_word": write_mode.CONFIRM_WORD,
-                "write_tools": sorted(WRITE_TOOLS),
-                "offered_write_tools": None if offered is None else sorted(set(offered) & WRITE_TOOLS),
+        permissions = self._permissions(state)
+        tools = self._write_tools(state)
+        state.pop("grants", None)
+        return {**state, "permissions": permissions, "error": error, "leads": list(dict.fromkeys(people)),
+                "confirm_word": write_mode.CONFIRM_WORD,
+                "write_tools": sorted(tools),
+                "offered_write_tools": None if offered is None else sorted(set(offered) & tools),
                 "max_writes": MAX_WRITES, "log": log}
 
     def _save_writes(self, payload):
-        if (set(payload) != {"enabled", "revision", "confirmed"} or type(payload["enabled"]) is not bool
-                or type(payload["confirmed"]) is not bool or not isinstance(payload["revision"], str)):
+        editing = "grants" in payload
+        needed = {"grants" if editing else "enabled", "revision", "confirmed"}
+        if (set(payload) - {"password"} != needed or type(payload["confirmed"]) is not bool
+                or not isinstance(payload["revision"], str)
+                or (not editing and type(payload["enabled"]) is not bool)):
             raise ConsoleError("提交内容无效。", 400)
-        if payload["enabled"] and not payload["confirmed"]:
-            raise ConsoleError("开启前请勾选确认：负责人在飞书里确认后，DeepSeek 会直接修改线上广告。", 400)
+        if editing or payload["enabled"]:
+            if not payload["confirmed"]:
+                raise ConsoleError("请勾选确认，授权人员在飞书确认后可修改指定店铺的线上广告。", 400)
+            if not self.password.verify(payload.get("password")):
+                raise ConsoleError("请核对所有者口令。", 403)
         try:
-            write_mode.save(self.settings, payload["enabled"], payload["revision"])
+            state = write_mode.load(self.settings)
+            if payload["revision"] != state["revision"]:
+                raise ConsoleError("写入设置已更新，请刷新后重试。", 409)
+            if editing or payload["enabled"]:
+                grants = payload.get("grants", state.get("grants"))
+                if not write_mode.valid_grants(grants) or (not editing and not grants):
+                    raise ConsoleError("请先保存有效的人员和店铺授权。", 400)
+                if grants:
+                    directory = directory_module.load(self.settings)
+                    people = write_access.candidates(self.settings, directory)
+                    with self.session_factory() as db:
+                        roster, _ = directory_module.latest_roster(db)
+                    if any(uid not in people or not set(ids) <= roster.keys() for uid, ids in grants.items()):
+                        raise ConsoleError("人员已移除或店铺未获授权，请刷新后重新选择。", 400)
+            write_mode.save(self.settings, payload.get("enabled"), payload["revision"], grants=payload.get("grants"))
         except write_mode.WriteModeError as exc:
             raise ConsoleError(exc.detail, exc.status_code) from None
-        _LOG.warning("Ad writes switched %s from the console", "on" if payload["enabled"] else "off")
+        if editing:
+            _LOG.warning("Console saved ad write grants for %d people", len(payload["grants"]))
+        else:
+            _LOG.warning("Ad writes switched %s from the console", "on" if payload["enabled"] else "off")
         return self._writes()
 
     def _install_skills(self):
@@ -926,8 +983,9 @@ class OwnerConsole:
             response = RedirectResponse(target, 303, headers=_HEADERS)
             _cookie(response, SESSION, "", 0)
             return response
-        large = {"/console/api/stores/save", "/console/api/reports", "/console/api/reports/preview"}
-        payload = await _body(request, "application/json", limit=98304 if path in large else 16384)
+        limits = {"/console/api/stores/save": 98304, "/console/api/reports": 98304,
+                  "/console/api/reports/preview": 98304, "/console/api/sparkx/write": write_mode.MAX_FILE}
+        payload = await _body(request, "application/json", limit=limits.get(path, 16384))
         run = asyncio.to_thread
         if path == "/console/api/sparkx":
             self._limit(request, "sparkx-write", 6, 12)
@@ -999,7 +1057,7 @@ class OwnerConsole:
             self._limit(request, "skills-choices", 20, 40)
             return await run(self._choose_skills, payload)
         if path == "/console/api/sparkx/write":
-            self._limit(request, "ad-write-switch", 6, 12)
+            self._limit(request, "ad-write-switch", 12, 30)
             return await run(self._save_writes, payload)
         raise ConsoleError("接口不存在。", 404)
 

@@ -18,13 +18,15 @@
   and test sends only read: offer them only the tools in `sparkx.client.READ_TOOLS`
   that SparkX also marks `readOnlyHint=true`. Do not add other data sources,
   collectors or their credentials.
-- Owner decision (Nov 2026, replaces the earlier read-only rule): ads may be changed
+- Owner decision (Jan 2027, per-person and per-store access): ads may be changed
   only through the Feishu bot's write mode, when the console's 「广告写入」 switch
-  (`data/sparkx-write.json`, off by default and off when unreadable) is on and a
-  总负责人 or 广告负责人 asks. Only then does DeepSeek also get the tools in
-  `sparkx.client.WRITE_TOOLS` and every official write Skill. The worker, never the
+  (`data/sparkx-write.json`, off by default and off when unreadable) is on.
+  Check the sender's grants for every targeted SparkX profile. A saved empty
+  grant map denies all writers, including leads. Keep the old lead-only policy
+  only for already-enabled v1 installations before their first grant save.
+  Only eligible senders get applicable write tools and Skills. The worker, never the
   model, decides the turn: a plan turn blocks every write call; writes run only in
-  the turn where the same lead, in the same conversation, answered exactly
+  the turn where the same authorized sender, in the same conversation, answered exactly
   「确认执行」 to that plan (at most 30 minutes old), at most `agent.MAX_WRITES`
   calls, and an interrupted execute turn is never run again. Every attempt is kept
   as a `sparkx_write` row without the confirmToken. SparkX's skill-platform tools

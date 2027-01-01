@@ -559,8 +559,23 @@ def test_optional_skills_can_be_switched_off_and_on(console, settings):
     assert console.post("/console/api/skills/choices", json=body, headers={"origin": ORIGIN}).status_code == 403
 
 
-def test_the_ad_write_switch_needs_a_confirmation_and_lists_every_attempt(console, settings, session_factory):
-    """Owner (Nov 2026): writing is off by default; switching it on enables every write Skill."""
+WRITE_PATH = "/console/api/sparkx/write"
+
+
+@pytest.fixture
+def write_directory(settings, session_factory):
+    with session_factory() as db:
+        stores.record_roster(db, ROSTER, datetime.now(timezone.utc))
+        db.commit()
+    return stores.save(settings, {
+        "101": {"monitored": False, "operators": [{"open_id": "ou_op1", "name": "运营甲"}]},
+        "999": {"monitored": True, "operators": []},  # local mapping outside the authorized roster
+    }, stores.load(settings)["revision"])
+
+
+def test_the_ad_write_switch_needs_a_confirmation_and_lists_every_attempt(console, settings, session_factory,
+                                                                         write_directory):
+    """Enabling requires an explicit grant, the owner password and confirmation."""
     from jx_alert.storage.models import SyncJob
     from test_skills import install_fake
 
@@ -570,14 +585,24 @@ def test_the_ad_write_switch_needs_a_confirmation_and_lists_every_attempt(consol
     assert view["enabled"] is False and view["revision"] == "0" * 64 and view["leads"] == ["老板", "广告主管"]
     assert view["offered_write_tools"] == ["batch_update_ads"] and view["log"] == []
     assert console.get("/console/api/overview").json()["writes"] == {"enabled": False}
-    unconfirmed = {"enabled": True, "revision": view["revision"], "confirmed": False}
+    assert view["permissions"]["configured"] is False and view["permissions"]["grants"] == {}
+    grant = {"grants": {"ou_adlead": ["101"]}, "revision": view["revision"], "confirmed": True, "password": PASSWORD}
+    toggle = {"enabled": True, "revision": view["revision"], "confirmed": True, "password": PASSWORD}
+    assert console.post(WRITE_PATH, json=toggle, headers=headers).status_code == 400
+    saved = console.post(WRITE_PATH, json=grant, headers=headers)
+    assert saved.status_code == 200 and saved.json()["enabled"] is False
+    assert console.post(WRITE_PATH, json=toggle, headers=headers).status_code == 409
+    unconfirmed = {**toggle, "revision": saved.json()["revision"], "confirmed": False}
     refused = console.post("/console/api/sparkx/write", json=unconfirmed, headers=headers)
     assert refused.status_code == 400 and "勾选确认" in refused.json()["error"]
     assert console.post("/console/api/sparkx/write", json={**unconfirmed, "confirmed": True},
                         headers={"origin": ORIGIN}).status_code == 403  # no CSRF token
-    assert console.post("/console/api/sparkx/write", json={**unconfirmed, "extra": 1}, headers=headers).status_code == 400
+    assert console.post(WRITE_PATH, json={**unconfirmed, "extra": 1}, headers=headers).status_code == 400
     on = console.post("/console/api/sparkx/write", json={**unconfirmed, "confirmed": True}, headers=headers)
     assert on.status_code == 200 and on.json()["enabled"] is True and on.json()["enabled_at"]
+    assert on.json()["permissions"]["grants"] == grant["grants"]
+    stale_edit = {**grant, "revision": saved.json()["revision"], "grants": {}}
+    assert console.post(WRITE_PATH, json=stale_edit, headers=headers).status_code == 409
     stale = console.post("/console/api/sparkx/write", json={"enabled": False, "revision": view["revision"],
                                                             "confirmed": False}, headers=headers)
     assert stale.status_code == 409
@@ -594,6 +619,86 @@ def test_the_ad_write_switch_needs_a_confirmation_and_lists_every_attempt(consol
     off = console.post("/console/api/sparkx/write", json={"enabled": False, "revision": on.json()["revision"],
                                                           "confirmed": False}, headers=headers)
     assert off.status_code == 200 and off.json()["enabled"] is False and off.json()["enabled_at"] is None
+    assert off.json()["permissions"]["grants"] == grant["grants"]
+
+
+def test_lan_access_does_not_authorize_ad_write_changes_without_the_owner_password(console, write_directory, settings):
+    from pathlib import Path
+
+    client = _proxied_console(console)
+    assert client.get("/console/").status_code == 200
+    headers = {"origin": LAN_ORIGIN, "x-csrf-token": client.get("/console/api/overview").json()["csrf"]}
+    before = client.get(WRITE_PATH).json()
+    grant = {"grants": {"ou_op1": ["101"]}, "revision": before["revision"], "confirmed": True}
+    assert client.post(WRITE_PATH, headers=headers, json={**grant, "confirmed": False,
+                                                        "password": PASSWORD}).status_code == 400
+    for fields in ({}, {"password": "incorrect owner password"}):
+        assert client.post(WRITE_PATH, headers=headers, json={**grant, **fields}).status_code == 403
+    assert client.get(WRITE_PATH).json()["revision"] == before["revision"]
+    saved = client.post(WRITE_PATH, headers=headers, json={**grant, "password": PASSWORD})
+    assert saved.status_code == 200 and saved.json()["permissions"]["grants"] == grant["grants"]
+    assert PASSWORD not in saved.text and PASSWORD not in Path(settings.sparkx_write_file).read_text(encoding="utf-8")
+    toggle = {"enabled": True, "revision": saved.json()["revision"], "confirmed": True}
+    for fields in ({}, {"password": "incorrect owner password"}):
+        assert client.post(WRITE_PATH, headers=headers, json={**toggle, **fields}).status_code == 403
+    assert client.get(WRITE_PATH).json()["enabled"] is False
+
+
+def test_write_grants_are_explicit_per_person_and_independent_of_monitoring(console, write_directory, settings):
+    headers = login(console)
+    view = console.get(WRITE_PATH).json()
+    scope = view["permissions"]
+    assert scope["error"] is None
+    people = {row["id"]: row["name"] for row in scope["people"] if row["available"]}
+    assert people == {"ou_lead": "老板", "ou_adlead": "广告主管", "ou_op1": "运营甲"}
+    assert {row["profile_id"] for row in scope["stores"] if row["authorized"]} == set(ROSTER)
+    grants = {"ou_lead": ["101", "102"], "ou_op1": ["101"], "ou_adlead": ["201"]}
+    payload = {"revision": view["revision"], "grants": grants, "confirmed": True, "password": PASSWORD}
+    saved = console.post(WRITE_PATH, headers=headers, json=payload)
+    assert saved.status_code == 200 and saved.json()["permissions"]["configured"] is True
+    assert console.get(WRITE_PATH).json()["permissions"]["grants"] == grants
+    assert stores.load(settings) == write_directory
+    toggle = {"enabled": True, "revision": saved.json()["revision"], "confirmed": True, "password": PASSWORD}
+    on = console.post(WRITE_PATH, headers=headers, json=toggle).json()
+    assert on["enabled"] is True
+    cleared = console.post(WRITE_PATH, headers=headers, json={**payload, "grants": {}, "revision": on["revision"]})
+    assert cleared.status_code == 200
+    empty = console.get(WRITE_PATH).json()
+    assert empty["permissions"]["grants"] == {} and empty["permissions"]["configured"] is True
+    assert console.post(WRITE_PATH, headers=headers, json={**toggle, "revision": empty["revision"]}).status_code == 400
+
+
+def test_invalid_write_grants_are_rejected_atomically(console, write_directory):
+    headers = login(console)
+    revision = console.get(WRITE_PATH).json()["revision"]
+    payload = {"revision": revision, "confirmed": True, "password": PASSWORD}
+    for grants in ({"ou_unknown": ["101"]}, {"ou_op2": ["101"]}, {"ou_op1": ["101", "999"]},
+                   {"ou_op1": ["101", "101"]}, {"ou_op1": ["0101"]}, {"ou_lead": ["*"]}, {"ou_lead": [101]},
+                   {"ou_op1": []}, {"运营甲": ["101"]}, None):
+        response = console.post(WRITE_PATH, headers=headers, json={**payload, "grants": grants})
+        assert response.status_code == 400, grants
+    after = console.get(WRITE_PATH).json()
+    assert after["revision"] == revision and after["permissions"]["configured"] is False
+
+
+def test_removed_operators_and_expired_store_authorizations_can_be_cleared(console, write_directory, settings,
+                                                                         session_factory):
+    headers = login(console)
+    grant = {"grants": {"ou_op1": ["101"]}, "revision": console.get(WRITE_PATH).json()["revision"],
+             "confirmed": True, "password": PASSWORD}
+    assert console.post(WRITE_PATH, headers=headers, json=grant).status_code == 200
+    stores.save(settings, {"101": {"monitored": True, "operators": []}}, write_directory["revision"])
+    with session_factory() as db:
+        stores.record_roster(db, {"102": ROSTER["102"]}, datetime.now(timezone.utc))
+        db.commit()
+    view = console.get(WRITE_PATH).json()
+    scope = view["permissions"]
+    assert not next(row for row in scope["people"] if row["id"] == "ou_op1")["available"]
+    assert not next(row for row in scope["stores"] if row["profile_id"] == "101")["authorized"]
+    toggle = {"enabled": True, "confirmed": True, "revision": view["revision"], "password": PASSWORD}
+    assert console.post(WRITE_PATH, headers=headers, json=toggle).status_code == 400
+    cleared = console.post(WRITE_PATH, headers=headers, json={**grant, "grants": {}, "revision": view["revision"]})
+    assert cleared.status_code == 200 and cleared.json()["permissions"]["grants"] == {}
 
 
 def test_a_used_session_is_renewed_and_an_idle_one_ends(tmp_path):

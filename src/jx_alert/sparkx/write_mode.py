@@ -1,7 +1,7 @@
 """The owner's 「广告写入」 switch: SparkX ad changes through the Feishu bot (owner decision, Nov 2026).
 
-Off by default, and off whenever the file cannot be read. When the owner switches it on in the
-console, the 负责人 (总负责人 and 广告负责人) may ask the Feishu bot to change ads: DeepSeek then
+Off by default, and off whenever the file cannot be read. Only people explicitly granted a
+SparkX profile by the owner may ask the Feishu bot to change its ads. DeepSeek then
 gets the write tools and every official write Skill, and a change runs only in the turn where
 the requester answered 「确认执行」 to the plan of the previous turn (see ai.agent and
 bot_service). Scheduled lanes, console previews and test sends never write.
@@ -15,6 +15,9 @@ from jx_alert.storage import private_file
 
 _EMPTY_REVISION = "0" * 64
 _REVISION = re.compile(r"[0-9a-f]{64}")
+_PERSON = re.compile(r"ou_[A-Za-z0-9_-]{1,197}")
+_PROFILE = re.compile(r"[1-9][0-9]{0,19}")
+MAX_FILE = 512 * 1024
 CONFIRM_WORD = "确认执行"
 
 
@@ -28,19 +31,37 @@ def _path(settings):
     return Path(getattr(settings, "sparkx_write_file", "/app/data/sparkx-write.json"))
 
 
+def valid_grants(grants):
+    """An empty object explicitly revokes everyone. There is no wildcard."""
+    return (isinstance(grants, dict) and len(grants) <= 500 and all(
+        isinstance(uid, str) and _PERSON.fullmatch(uid)
+        and isinstance(ids, list) and 1 <= len(ids) <= 2000
+        and all(isinstance(pid, str) and _PROFILE.fullmatch(pid) for pid in ids)
+        and len(set(ids)) == len(ids) for uid, ids in grants.items()
+    ) and sum(map(len, grants.values())) <= 8000)
+
+
 def load(settings):
-    """{"revision", "enabled", "updated_at", "enabled_at"}; raises WriteModeError when unreadable."""
+    """Version 1 is the old lead-only switch. Version 2 always has a complete grant map."""
     try:
-        data = private_file.read_json(_path(settings), max_bytes=16 * 1024)
-    except ValueError:
+        data = private_file.read_json(_path(settings), max_bytes=MAX_FILE)
+    except (OSError, ValueError):
         raise WriteModeError() from None
     if data is None:
         return {"revision": _EMPTY_REVISION, "enabled": False, "updated_at": None, "enabled_at": None}
-    if (not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("revision"), str)
+    if (not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] not in (1, 2)
+            or not isinstance(data.get("revision"), str)
             or not _REVISION.fullmatch(data["revision"]) or type(data.get("enabled")) is not bool):
         raise WriteModeError()
-    return {"revision": data["revision"], "enabled": data["enabled"], "updated_at": data.get("updated_at"),
-            "enabled_at": data.get("enabled_at")}
+    state = {"revision": data["revision"], "enabled": data["enabled"], "updated_at": data.get("updated_at"),
+             "enabled_at": data.get("enabled_at")}
+    if data["version"] == 2:
+        if not valid_grants(data.get("grants")):
+            raise WriteModeError()
+        state["grants"] = data["grants"]
+    elif "grants" in data:
+        raise WriteModeError()
+    return state
 
 
 def enabled(settings):
@@ -51,8 +72,11 @@ def enabled(settings):
         return False
 
 
-def save(settings, enabled_value, revision):
-    if type(enabled_value) is not bool or not isinstance(revision, str) or not _REVISION.fullmatch(revision):
+def save(settings, enabled_value, revision, *, grants=None):
+    """Change either the switch or the grants under one lock and a shared revision."""
+    switch_edit = grants is None and type(enabled_value) is bool
+    grants_edit = enabled_value is None and valid_grants(grants)
+    if not isinstance(revision, str) or not _REVISION.fullmatch(revision) or not (switch_edit or grants_edit):
         raise WriteModeError("提交的写入设置无效，请刷新。", 400)
     path = _path(settings)
     now = datetime.now(timezone.utc).isoformat()
@@ -61,14 +85,20 @@ def save(settings, enabled_value, revision):
             current = load(settings)
             if current["revision"] != revision:
                 raise WriteModeError("写入设置已更新，请刷新后重试。", 409)
+            if grants is not None:
+                enabled_value = current["enabled"]
+            else:
+                grants = current.get("grants")
             candidate = {"version": 1, "revision": secrets.token_hex(32), "enabled": enabled_value, "updated_at": now,
                          "enabled_at": (current["enabled_at"] if current["enabled"] else now) if enabled_value else None}
+            if grants is not None:
+                candidate.update(version=2, grants=grants)
             private_file.replace_json(path, candidate)
     except private_file.Busy:
         raise WriteModeError("写入设置正在保存，请稍后刷新。", 409) from None
     except (OSError, ValueError):
         raise WriteModeError("写入设置无法保存，请检查 data 目录权限。", 503) from None
-    return load(settings)
+    return {key: value for key, value in candidate.items() if key != "version"}
 
 
 def confirms(question):

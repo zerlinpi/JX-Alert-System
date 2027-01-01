@@ -226,6 +226,46 @@ td.col-actions { text-align: end; }
 .skills-table details p, #skills-facts details p { margin-top: 4px; overflow-wrap: anywhere; }
 .skill-name span.muted, .skill-state span.muted { display: block; font-size: 12px; font-family: inherit; }
 .skill-state { min-width: 120px; }
+#writes-title { scroll-margin-top: 92px; }
+.write-access { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; font-size: 13px; }
+.write-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 12px; overflow-wrap: anywhere; }
+#writes-switch { padding: 10px 12px; border-radius: var(--radius-sm); background: var(--soft); }
+#writes-switch:disabled .switch, #writes-enabled:disabled + .switch-track { opacity: .55; cursor: not-allowed; }
+.grant-grid { display: grid; grid-template-columns: minmax(200px, 28%) minmax(0, 1fr); border: 1px solid var(--line);
+  border-radius: var(--radius); overflow: hidden; }
+.grant-pane { display: grid; gap: 8px; min-width: 0; padding: 12px; grid-template-rows: auto auto 1fr; }
+.grant-pane + .grant-pane { border-inline-start: 1px solid var(--line); }
+.grant-pane > .write-bar { min-height: 30px; }
+.grant-tools { display: flex; align-items: center; gap: 8px; }
+.grant-list { display: grid; align-content: start; gap: 4px; max-height: 284px; min-height: 110px;
+  overflow-y: auto; overscroll-behavior: contain; padding: 4px; margin-inline: -4px; }
+#grant-stores { grid-template-columns: repeat(auto-fill, minmax(min(196px,100%), 1fr)); }
+.grant-list > p { grid-column: 1 / -1; text-align: center; padding-block: 20px; }
+.grant-list button, .grant-list label { display: flex; align-items: center; gap: 9px; padding: 8px 10px; min-width: 0;
+  border: 1px solid transparent; border-radius: var(--radius-sm); background: var(--panel); text-align: start; overflow-wrap: anywhere; }
+.grant-list label { cursor: pointer; border-color: var(--line); }
+.grant-list label:has(:disabled) { cursor: not-allowed; color: var(--muted); }
+.grant-list label:hover, .grant-list button:hover { background: var(--soft); }
+.grant-list button[aria-pressed="true"] { background: var(--accent); color: #fff; }
+.grant-list button[aria-pressed="true"] .hint { color: var(--side-text); }
+.grant-list label:has(:checked) { border-color: var(--accent); background: var(--accent-light); }
+.grant-list .hint { display: block; }
+.grant-list button .grant-total { margin-inline-start: auto; font-variant-numeric: tabular-nums; white-space: nowrap; }
+#grant-stale { color: var(--warn); background: var(--warn-bg); padding: 8px 12px; border-radius: var(--radius-sm); }
+#grant-diff { padding-inline-start: 20px; color: var(--ink-2); overflow-wrap: anywhere; max-height: 130px; overflow-y: auto; }
+.write-approval { display: flex; flex-wrap: wrap; gap: 10px 14px; margin-top: 10px; align-items: center; }
+.write-approval .check { flex: 1 1 240px; }
+.write-approval .field { display: flex; flex: 0 1 270px; align-items: center; min-width: 0; gap: 10px; }
+.write-approval .field span { flex: none; }
+.write-help summary { cursor: pointer; color: var(--muted); }
+.write-help .facts { margin-top: 10px; }
+@media (max-width: 830px), (min-width: 921px) and (max-width: 1050px) {
+  .grant-grid { grid-template-columns: minmax(0,1fr); }
+  .grant-pane + .grant-pane { border: 0; border-top: 1px solid var(--line); }
+  #grant-people { max-height: 158px; min-height: 0; }
+  .grant-tools { flex-wrap: wrap; }
+  .grant-tools input { flex: 1 1 120px; }
+}
 .write-log td { vertical-align: top; }
 .write-log td:nth-child(1), .write-log td:nth-child(3) { white-space: nowrap; }
 .write-log .payload { display: block; min-width: 220px; max-width: 420px; max-height: 160px; overflow: auto; white-space: pre-wrap;
