@@ -73,6 +73,8 @@ class Settings(BaseSettings):
     console_sessions_file: str = "/app/data/secrets/console-sessions.sqlite3"
     console_forwarded_allow_ips: str = Field(default="127.0.0.1", validation_alias=AliasChoices(
         "console_forwarded_allow_ips", "mcp_forwarded_allow_ips"))
+    # Opt in on the console service only. The gateway itself is never a trusted client.
+    console_lan_gateway: str = ""
 
     # Prefer DATABASE_URL when explicitly supplied; otherwise compose a URL safely
     # from DB_* fields so passwords containing URL-reserved characters are escaped.
@@ -105,7 +107,7 @@ RUNTIME_KEYS = frozenset({
     "feishu_bot_question_max_age_minutes", "deepseek_credentials_file", "deepseek_model",
     "deepseek_request_timeout", "sparkx_credentials_file", "sparkx_stores_file", "sparkx_timeout", "sparkx_skills_dir",
     "notification_settings_file", "console_public_url", "console_owner_credentials_file",
-    "console_sessions_file", "console_forwarded_allow_ips",
+    "console_sessions_file", "console_forwarded_allow_ips", "console_lan_gateway",
 })
 # Earlier names of the console settings; still applied when the new name is absent.
 _RENAMED = {"mcp_public_url": "console_public_url",

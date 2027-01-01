@@ -2,6 +2,18 @@
 
 管理台在本机通过 HTTPS 打开。飞书长连接、SparkX 查询、DeepSeek 分析和 Skills 同步都由本机主动联网，路由器可以保持现有设置。要准点通知，主机和 Docker 需要保持运行，并能访问飞书、SparkX、DeepSeek 和 GitHub。[飞书长连接说明](https://open.feishu.cn/document/server-side-sdk/python--sdk/handle-events)
 
+## 可选的办公网免密访问
+
+默认所有入口都要求所有者口令。启用后，**该网段能直连管理台的设备都拥有完整管理权限**。访客网络应与办公网隔离。公网域名入口仍需原口令。
+
+仅在独立的内网 HTTPS 反向代理上使用。以下地址是示例。
+
+- 控制台服务设置 `CONSOLE_PUBLIC_URL=https://192.168.10.20:19441`，`CONSOLE_LAN_GATEWAY=192.168.10.1/24`。后者填写实际网关和前缀，支持 /24 到 /30 的私有 IPv4 网段。网关和服务器自身不能免密。
+- `CONSOLE_FORWARDED_ALLOW_IPS` 只填直连控制台的单个代理 IP，该地址须在办公网段之外。控制台后端端口不对外发布。[Uvicorn 代理设置](https://uvicorn.dev/settings/#http)
+- 最后一跳 Nginx 分别将 `X-Real-IP`、`X-Forwarded-For` 覆写为 `$remote_addr`，将 `X-Forwarded-Proto` 设为 `https`。保留原始连接来源，禁止拼接客户端传入的地址。公网请求须由被排除的服务器或办公网段外的独立代理转入。不要从办公网其他地址反代公网流量。[Nginx 请求头设置](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_set_header)
+
+进入 `/console/` 时签发独立内网会话。接口每次重新判定来源，写操作仍须通过同源和 CSRF 校验。上线前分别验证内网进入、域名跳转登录和携带内网 Cookie 访问域名接口返回 401。修改网关、地址或代理后需重新验收。清空 `CONSOLE_LAN_GATEWAY` 并重新创建控制台服务即可关闭免密。
+
 ## 第一次启动
 
 准备 Git、Python 3.8 或更新版本，以及 Docker Compose 2.24.4 或更新版本。Windows 使用 Docker Desktop 的 Linux 容器模式。在本机新目录运行以下命令。Windows 若只安装了 Python 启动器，可用 `py -3` 代替 `python`。

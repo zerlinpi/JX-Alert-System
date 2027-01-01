@@ -1,6 +1,7 @@
 """Owner console: SparkX connection and Skills, store directory, recipients, lanes and DeepSeek.
 
-A single owner password (PBKDF2 file) opens a browser session that is renewed while it
+A single owner password (PBKDF2 file) or an explicitly enabled direct LAN connection
+opens a browser session that is renewed while it
 is used (12 hours without a request ends it, 7 days after login at the latest). Every
 POST needs the same-origin header and the session-bound CSRF token. Secrets are
 write-only: tokens and keys are never returned to the browser. Previews run DeepSeek
@@ -17,6 +18,7 @@ import hashlib
 import hmac
 import html
 from importlib.resources import files
+from ipaddress import IPv4Address, IPv4Interface, IPv4Network
 import json
 import logging
 import re
@@ -29,6 +31,7 @@ from sqlalchemy import or_, select
 from starlette.applications import Starlette
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from jx_alert import admin_feishu
 from jx_alert.ai import deepseek_config
@@ -253,6 +256,44 @@ class PreviewJobs:
                 job["sent"] = sorted(set(job["sent"]) | set(targets))
 
 
+class ConsoleProxy:
+    """Keep the socket peer before Uvicorn resolves the forwarded client."""
+
+    def __init__(self, app, *, trusted_hosts):
+        self.forwarded = ProxyHeadersMiddleware(app, trusted_hosts=trusted_hosts)
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            peer = scope.get("client")
+            scope["jx.console_proxy"] = peer[0] if peer else None
+        await self.forwarded(scope, receive, send)
+
+
+def _lan_clients(settings, hostname):
+    """Only a small, explicitly configured office subnet behind one pinned reverse proxy.
+
+    The public gateway rewrites Host and Origin. Neither is proof of local access.
+    Exclude both the router and the server (the public reverse proxy runs there).
+    """
+    if not settings.console_lan_gateway:
+        return frozenset()
+    try:
+        gateway = IPv4Interface(settings.console_lan_gateway)
+        server = IPv4Address(hostname)
+        proxy = IPv4Address(settings.console_forwarded_allow_ips)
+    except (ValueError, TypeError):
+        return frozenset()
+    network = gateway.network
+    private_blocks = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+    if (not 24 <= network.prefixlen <= 30 or proxy in network
+            or not any(network.subnet_of(IPv4Network(block)) for block in private_blocks)):
+        return frozenset()
+    hosts = set(network.hosts())
+    if server == gateway.ip or not {server, gateway.ip} <= hosts:
+        return frozenset()
+    return frozenset(str(ip) for ip in hosts - {server, gateway.ip})
+
+
 class OwnerConsole:
     def __init__(self, settings, password, sessions, *, session_factory=SessionLocal, runner=None):
         self.settings = settings
@@ -263,6 +304,11 @@ class OwnerConsole:
             raise ValueError("CONSOLE_PUBLIC_URL must be the console's https:// origin")
         self.origin = f"{url.scheme}://{url.netloc}"
         self.host = url.netloc.lower()
+        self.lan_clients = _lan_clients(settings, url.hostname)
+        # A token issued without a password can never validate against the owner
+        # database, even if replayed on the public origin or after a rollback.
+        self.lan_sessions = (SessionStore(sessions.path.with_name(sessions.path.name + ".lan"), clock=sessions.clock)
+                             if self.lan_clients else None)
         self.session_factory = session_factory
         self.runner = runner
         self.previews = PreviewJobs()
@@ -294,6 +340,18 @@ class OwnerConsole:
     def _valid_origin(self, request):
         return request.headers.getlist("origin") == [self.origin]
 
+    def _store(self, request):
+        # Uvicorn resolves request.client only through console_forwarded_allow_ips.
+        # The final proxy must overwrite both headers with its TCP peer, never append.
+        peer = request.client.host if request.client else None
+        if (peer in self.lan_clients
+                and request.scope.get("jx.console_proxy") == self.settings.console_forwarded_allow_ips
+                and request.headers.getlist("x-forwarded-for") == [peer]
+                and request.headers.getlist("x-real-ip") == [peer]
+                and request.headers.getlist("x-forwarded-proto") == ["https"]):
+            return self.lan_sessions
+        return self.sessions
+
     @staticmethod
     def _asset(name):
         return files("jx_alert").joinpath("admin_ui", name).read_text(encoding="utf-8")
@@ -308,15 +366,30 @@ class OwnerConsole:
     async def home(self, request):
         if not self._valid_host(request):
             return _error("请通过管理台的 HTTPS 地址访问。", 400)
+        store = self._store(request)
         token = request.cookies.get(SESSION, "")
-        if not await asyncio.to_thread(self.sessions.valid, token):
-            return RedirectResponse("/console/login", 303, headers=_HEADERS)
-        return HTMLResponse(self._asset("index.html").replace("{{CSRF}}", _csrf(token)), headers=_HEADERS)
+        issue = not await asyncio.to_thread(store.valid, token)
+        if issue:
+            if store is self.sessions:
+                return RedirectResponse("/console/login", 303, headers=_HEADERS)
+            if not self._rate_allowed(request, "lan-login", per_ip=20, total=180):
+                return _error("进入次数过多，请一分钟后重试。", 429)
+            token = await asyncio.to_thread(store.new)
+        response = HTMLResponse(self._asset("index.html").replace("{{CSRF}}", _csrf(token)), headers=_HEADERS)
+        if issue:
+            _cookie(response, SESSION, token, SESSION_TTL)
+        return response
 
     async def login(self, request):
         if not self._valid_host(request):
             return _error("请通过管理台的 HTTPS 地址访问。", 400)
-        if request.method == "GET":
+        if self._store(request) is self.lan_sessions:
+            if request.method == "POST":
+                return _error("请从内网入口重新进入管理台。", 403)
+            if request.method == "GET" and request.query_params.get("signed_out") == "1":
+                return HTMLResponse(self._asset("signed_out.html"), headers=_HEADERS)
+            return RedirectResponse("/console/", 303, headers=_HEADERS)
+        if request.method in ("GET", "HEAD"):
             if await asyncio.to_thread(self.sessions.valid, request.cookies.get(SESSION, "")):
                 return RedirectResponse("/console/", 303, headers=_HEADERS)
             return self._login_page()
@@ -766,12 +839,13 @@ class OwnerConsole:
         if not self._valid_host(request):
             return _error("请通过管理台的 HTTPS 地址访问。", 400)
         token = request.cookies.get(SESSION, "")
-        if not await asyncio.to_thread(self.sessions.valid, token):
+        store = self._store(request)
+        if not await asyncio.to_thread(store.valid, token):
             return _error("登录已过期，请重新登录。", 401)
         path = request.url.path
         try:
             if request.method == "POST":
-                data = await self._post(request, token, path)
+                data = await self._post(request, token, path, store)
             else:
                 data = await self._get(request, path)
                 if path == "/console/api/overview":
@@ -836,7 +910,7 @@ class OwnerConsole:
             return await run(self._download, request)
         raise ConsoleError("接口不存在。", 404)
 
-    async def _post(self, request, token, path):
+    async def _post(self, request, token, path, store):
         if not self._valid_origin(request):
             raise ConsoleError("请求来源无效。", 403)
         if path == "/console/logout":
@@ -847,8 +921,9 @@ class OwnerConsole:
         if not re.fullmatch(r"[0-9a-f]{64}", supplied) or not hmac.compare_digest(_csrf(token), supplied):
             raise ConsoleError("页面验证已过期，请刷新。", 403)
         if path == "/console/logout":
-            await asyncio.to_thread(self.sessions.remove, token)
-            response = RedirectResponse("/console/login", 303, headers=_HEADERS)
+            await asyncio.to_thread(store.remove, token)
+            target = "/console/login?signed_out=1" if store is self.lan_sessions else "/console/login"
+            response = RedirectResponse(target, 303, headers=_HEADERS)
             _cookie(response, SESSION, "", 0)
             return response
         large = {"/console/api/stores/save", "/console/api/reports", "/console/api/reports/preview"}
@@ -951,12 +1026,13 @@ def create_browser_app():
     settings = get_settings()
     console = OwnerConsole(settings, OwnerPassword(settings.console_owner_credentials_file),
                            SessionStore(settings.console_sessions_file))
-    return Starlette(routes=console.routes())
+    app = Starlette(routes=console.routes())
+    app.add_middleware(ConsoleProxy, trusted_hosts=settings.console_forwarded_allow_ips)
+    return app
 
 
 if __name__ == "__main__":
     import uvicorn
-    from jx_alert.config import get_settings
 
-    uvicorn.run(create_browser_app(), host="0.0.0.0", port=8002, access_log=False,
-                proxy_headers=True, forwarded_allow_ips=get_settings().console_forwarded_allow_ips)
+    # ConsoleProxy must see the original peer. Resolve forwarded headers exactly once.
+    uvicorn.run(create_browser_app(), host="0.0.0.0", port=8002, access_log=False, proxy_headers=False)

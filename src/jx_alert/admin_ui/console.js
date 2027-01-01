@@ -1416,8 +1416,11 @@
       if (doc.visibilityState === "visible" && state.view === "sparkx") syncSkills();
     });
     $("logout").addEventListener("click", async () => {
-      try { await win.fetch("/console/logout", { method: "POST", credentials: "same-origin", headers: { "X-CSRF-Token": csrf } }); }
-      finally { win.location.assign("/console/login"); }
+      try {
+        const response = await win.fetch("/console/logout", { method: "POST", credentials: "same-origin", headers: { "X-CSRF-Token": csrf } });
+        if (!response.ok && response.status !== 401) throw new Error();
+        win.location.assign("/console/login?signed_out=1");
+      } catch { toast("退出失败，请重试。", "error"); }
     });
 
     // stores

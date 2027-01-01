@@ -9,7 +9,7 @@ from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
 from jx_alert import admin_feishu
-from jx_alert.admin_console import OwnerConsole
+from jx_alert.admin_console import SESSION, ConsoleProxy, OwnerConsole
 from jx_alert.console_auth import OwnerPassword, SessionStore, create_owner_credentials
 from jx_alert.sparkx import skills as skill_store
 from jx_alert.sparkx import stores
@@ -17,6 +17,9 @@ from lane_fakes import ROSTER, runner_for
 
 ORIGIN = "https://jx.example"
 PASSWORD = "correct horse battery staple"
+LAN_ORIGIN = "https://192.168.110.28:19441"
+LAN_PROXY = "172.29.61.10"
+LAN_USER = "192.168.110.42"
 
 
 @pytest.fixture
@@ -55,14 +58,119 @@ def console(settings, session_factory, tmp_path, drafts, gate, monkeypatch):
     return client
 
 
-def login(client):
+def login(client, origin=ORIGIN):
     page = client.get("/console/login")
     token = re.search(r'name="csrf" value="([^"]+)"', page.text).group(1)
-    response = client.post("/console/login", data={"csrf": token, "password": PASSWORD}, headers={"origin": ORIGIN},
+    response = client.post("/console/login", data={"csrf": token, "password": PASSWORD}, headers={"origin": origin},
                            follow_redirects=False)
     assert response.status_code == 303 and response.headers["location"] == "/console/"
     csrf = re.search(r'name="jx-console-csrf" content="([0-9a-f]{64})"', client.get("/console/").text).group(1)
-    return {"origin": ORIGIN, "x-csrf-token": csrf}
+    return {"origin": origin, "x-csrf-token": csrf}
+
+
+def _forwarded(ip):
+    return {"x-forwarded-for": ip, "x-real-ip": ip, "x-forwarded-proto": "https"}
+
+
+def _proxied_console(console, *, peer=LAN_PROXY, gateway="192.168.110.1/24", trusted=LAN_PROXY):
+    owner = console.owner_console
+    configured = owner.settings.model_copy(update={
+        "console_public_url": LAN_ORIGIN, "console_lan_gateway": gateway, "console_forwarded_allow_ips": trusted,
+    })
+    app = OwnerConsole(configured, owner.password, owner.sessions, session_factory=owner.session_factory,
+                       runner=owner.runner)
+    proxy = ConsoleProxy(Starlette(routes=app.routes()), trusted_hosts=trusted)
+    return TestClient(proxy, client=(peer, 1234), base_url=LAN_ORIGIN, headers=_forwarded(LAN_USER))
+
+
+def test_lan_entry_issues_an_isolated_session_and_requires_csrf_for_writes(console):
+    client = _proxied_console(console)
+    assert client.get("/console/api/overview").status_code == 401
+    entry = client.get("/console/login", follow_redirects=False)
+    assert entry.status_code == 303 and entry.headers["location"] == "/console/"
+    home = client.get("/console/", follow_redirects=False)
+    assert home.status_code == 200
+    token = client.cookies[SESSION]
+    assert not console.owner_console.sessions.valid(token)
+    assert client.get("/console", follow_redirects=False).status_code == 200 and client.cookies[SESSION] == token
+    csrf = client.get("/console/api/overview").json()["csrf"]
+    assert f'name="jx-console-csrf" content="{csrf}"' in home.text
+    path = "/console/api/reports"
+    reports = client.get(path).json()
+    payload = {"revision": reports["revision"], "lanes": reports["lanes"]}
+    payload["lanes"]["daily"]["prompt"] = "内网保存测试"
+    headers = {"origin": LAN_ORIGIN, "x-csrf-token": csrf}
+    assert client.post(path, json=payload, headers={"origin": LAN_ORIGIN}).status_code == 403
+    assert client.post(path, json=payload, headers={**headers, "origin": ORIGIN}).status_code == 403
+    saved = client.post(path, json=payload, headers=headers)
+    assert saved.status_code == 200 and saved.json()["lanes"]["daily"]["prompt"] == "内网保存测试"
+
+
+def test_lan_session_cannot_follow_a_browser_offsite_but_password_login_still_works(console):
+    client = _proxied_console(console)
+    assert client.get("/console/").status_code == 200
+    token = client.cookies[SESSION]
+    csrf = client.get("/console/api/overview").json()["csrf"]
+    for ip in ("192.168.110.1", "192.168.110.28", "192.168.110.0", "192.168.110.255",
+               "172.29.61.11", "192.168.111.42", "203.0.113.42"):
+        client.headers.update(_forwarded(ip))
+        assert client.get("/console/api/overview").status_code == 401, ip
+        home = client.get("/console/", follow_redirects=False)
+        assert home.status_code == 303 and home.headers["location"] == "/console/login", ip
+    assert client.post("/console/logout", headers={"origin": LAN_ORIGIN, "x-csrf-token": csrf},
+                       follow_redirects=False).status_code == 401
+    login(client, origin=LAN_ORIGIN)
+    assert client.cookies[SESSION] != token and console.owner_console.sessions.valid(client.cookies[SESSION])
+    assert client.get("/console/api/overview").status_code == 200
+
+
+def test_lan_requires_one_consistent_forwarded_address_from_the_trusted_proxy(console):
+    client = _proxied_console(console)
+    assert client.get("/console/").status_code == 200
+    forwarded = _forwarded(LAN_USER)
+    for name in forwarded:
+        assert client.headers.pop(name)
+        assert client.get("/console/api/overview").status_code == 401, name
+        client.headers.update(forwarded)
+        duplicate = [(name, forwarded[name]), (name, forwarded[name])]
+        assert client.get("/console/api/overview", headers=duplicate).status_code == 401, name
+    for bad in ({"x-real-ip": "203.0.113.42"}, {"x-forwarded-for": f"203.0.113.42, {LAN_USER}"},
+                {"x-forwarded-for": f"{LAN_USER}, {LAN_PROXY}"}, {"x-forwarded-for": "invalid"}):
+        assert client.get("/console/api/overview", headers=bad).status_code == 401, bad
+    assert client.get("/console/", headers={"x-forwarded-proto": "http"}).status_code == 400
+    assert client.get("/console/", headers={"host": "evil.example"}).status_code == 400
+    for peer in ("172.29.61.11", "203.0.113.42", LAN_USER):
+        direct = _proxied_console(console, peer=peer)
+        direct.cookies.update(client.cookies)
+        assert direct.get("/console/api/overview").status_code == 401, peer
+        assert direct.get("/console/", follow_redirects=False).status_code == 303, peer
+
+
+def test_disabled_or_misconfigured_lan_falls_back_to_password(console):
+    for invalid in ({"gateway": ""}, {"gateway": "invalid"}, {"gateway": "192.168.110.1/16"},
+                    {"gateway": "192.168.111.1/24"}, {"gateway": "192.168.110.28/24"},
+                    {"trusted": "*"}, {"trusted": f"{LAN_PROXY},127.0.0.1"}):
+        client = _proxied_console(console, **invalid)
+        page = client.get("/console/login", follow_redirects=False)
+        assert page.status_code == 200 and 'name="password"' in page.text, invalid
+        assert client.get("/console/", follow_redirects=False).status_code == 303, invalid
+        assert client.get("/console/api/overview").status_code == 401, invalid
+
+
+def test_lan_logout_revokes_the_token_and_waits_for_explicit_reentry(console):
+    client = _proxied_console(console)
+    client.get("/console/")
+    token = client.cookies[SESSION]
+    csrf = client.get("/console/api/overview").json()["csrf"]
+    response = client.post("/console/logout", headers={"origin": LAN_ORIGIN, "x-csrf-token": csrf},
+                           follow_redirects=False)
+    assert response.status_code == 303 and response.headers["location"] == "/console/login?signed_out=1"
+    page = client.get(response.headers["location"], follow_redirects=False)
+    assert page.status_code == 200 and "重新进入" in page.text and 'action="/console/"' in page.text
+    assert SESSION not in client.cookies
+    replay = {"cookie": f"{SESSION}={token}"}
+    assert client.get("/console/api/overview", headers=replay).status_code == 401
+    assert client.get("/console/").status_code == 200 and client.cookies[SESSION] != token
 
 
 def test_login_is_required_and_rejects_wrong_passwords(console):
